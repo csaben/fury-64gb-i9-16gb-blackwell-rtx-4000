@@ -17,6 +17,11 @@ curl -fsSL https://raw.githubusercontent.com/csaben/fury-64gb-i9-16gb-blackwell-
 curl -fsSL https://raw.githubusercontent.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/main/wsl/bootstrap.sh | bash -s -- --model both
 ```
 
+*(If IT blocks `raw.githubusercontent.com`, clone directly inside WSL instead:)*
+```bash
+git clone https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000.git ~/fury-llm-setup && bash ~/fury-llm-setup/wsl/setup-wsl.sh
+```
+
 What that single WSL command does automatically:
 - Writes the 48GB `.wslconfig` to your Windows home directory via WSL interop (and reminds you if you need a one-time `wsl --shutdown` for the RAM boost)
 - Installs **Remote - WSL** and **Roo Code** into VS Code via WSL interop, and copies `roo-code-settings.json` straight into your Windows `Downloads` folder
@@ -33,7 +38,7 @@ What that single WSL command does automatically:
    - Click the blue **`><`** icon in VS Code's bottom-left corner → **Connect to WSL** → open your repo folder (or from WSL terminal run `code .`).
 2. **Try Roo Code (VS Code sidebar, one-time 2-click import):**
    - Click the **Roo Code** icon in the VS Code sidebar → **Settings (gear icon)** → scroll to bottom → **Import Settings**.
-   - Pick `configs\roo-code-settings.json` from this repo.
+   - Pick `roo-code-settings.json` from your Windows **`Downloads`** folder (copied there automatically during setup; also at `configs/roo-code-settings.json` in the repo).
    - Start pasting tracebacks or asking it to inspect/fix files — it talks to `http://127.0.0.1:8080/v1` with `maxTokens: 16384`.
 3. **Try OpenCode TUI (VS Code's WSL terminal):**
    - Already pre-configured at `~/.config/opencode/opencode.json`.
@@ -93,12 +98,13 @@ Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined
 
 | Path | Purpose |
 | --- | --- |
-| `setup.ps1` | Windows entrypoint: checks GPU/WSL2, installs `.wslconfig`, installs Remote-WSL & Roo Code extensions, triggers WSL build & verification |
+| `wsl/bootstrap.sh` | One-line WSL2 bootstrap (`curl \| bash`): installs `git` if missing, clones repo, runs `wsl/setup-wsl.sh` |
+| `wsl/setup-wsl.sh` | Full WSL2 setup: configures `.wslconfig` & VS Code extensions via WSL interop, copies Roo settings to `Downloads`, installs WSL CUDA Toolkit (toolkit-only), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
+| `setup.cmd` / `setup.ps1` | Optional Windows entrypoints (only needed if you prefer launching from PowerShell/CMD) |
 | `configs/wslconfig.template` | Raises WSL2 RAM cap to `48GB` (of 64GB), enables `localhostForwarding=true` and gradual memory reclaim |
 | `configs/models.env` | Tuned `Qwen3.5-35B-A3B` and `Qwen3-Coder-30B-A3B` Unsloth `UD-Q4_K_XL` profiles + sampling parameters |
 | `configs/opencode.json` | OpenCode provider wired to `http://127.0.0.1:8080/v1` with `tool_call: true`, `output: 16384` |
 | `configs/roo-code-settings.json` | Importable Roo Code profiles (`fury-local-coder` 64k / `fury-local-coder-32k`) with `maxTokens: 16384` |
-| `wsl/setup-wsl.sh` | Installs WSL CUDA Toolkit (toolkit-only, never touches Windows GPU driver), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
 | `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`) |
 | `wsl/verify.py` | Zero-dependency Python end-to-end verification suite (CUDA log scan, `/health`, non-truncated traceback fix, real OpenAI `tool_calls` round-trip, tok/s) |
 
