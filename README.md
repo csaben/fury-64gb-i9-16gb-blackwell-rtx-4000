@@ -136,10 +136,11 @@ fury-llm stop || true
 pkill -f llama-server 2>/dev/null || true
 taskkill.exe /IM llama-server.exe /F 2>/dev/null || true
 
-# 2. Pull the latest fury-llm CLI
-cd ~/fury-llm-setup && git pull && cp wsl/fury-llm ~/.local/share/fury-llm/fury-llm
+# 2. Pull the latest fury-llm CLI & model URLs (switches to IPv4 curl downloads + reuses existing cache)
+cd ~/fury-llm-setup && git pull && cp wsl/fury-llm configs/models.env ~/.local/share/fury-llm/
 
 # 3. Start the real Blackwell sm_120 server and verify
+#    (Tip: qwen3-coder is already cached if you ran --model both, so it starts in ~15s!)
 fury-llm start qwen35
 fury-llm verify
 ```

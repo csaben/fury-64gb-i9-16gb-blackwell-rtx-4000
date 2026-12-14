@@ -31,7 +31,7 @@ if [[ -f "${OVERRIDES_FILE}" ]]; then
 fi
 
 export LLAMA_CACHE
-mkdir -p "${LLAMA_CACHE}"
+mkdir -p "${FURY_MODELS_DIR}" "${LLAMA_CACHE}"
 
 LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$(command -v llama-server || echo "${HOME}/src/llama.cpp/build/bin/llama-server")}"
 LLAMA_CLI_BIN="${LLAMA_CLI_BIN:-$(command -v llama-cli || echo "${HOME}/src/llama.cpp/build/bin/llama-cli")}"
@@ -92,6 +92,52 @@ PY
     fi
 }
 
+find_existing_gguf() {
+    local filename="$1"
+    local direct="${FURY_MODELS_DIR}/${filename}"
+    if [[ -f "${direct}" ]]; then
+        local sz
+        sz=$(stat -c%s "${direct}" 2>/dev/null || echo 0)
+        if [[ "${sz}" -gt 1000000000 ]]; then
+            echo "${direct}"
+            return 0
+        fi
+    fi
+    # Also check legacy LLAMA_CACHE for any already-downloaded GGUF so we never re-download
+    local candidate=""
+    for candidate in "${LLAMA_CACHE}"/*"${filename}" "${HOME}/.cache/llama.cpp"/*"${filename}"; do
+        if [[ -f "${candidate}" ]]; then
+            local sz
+            sz=$(stat -c%s "${candidate}" 2>/dev/null || echo 0)
+            if [[ "${sz}" -gt 1000000000 ]]; then
+                echo "${candidate}"
+                return 0
+            fi
+        fi
+    done
+    return 1
+}
+
+ensure_model_downloaded() {
+    local filename="$1"
+    local url="$2"
+    local existing=""
+    if existing=$(find_existing_gguf "${filename}"); then
+        RESOLVED_MODEL_PATH="${existing}"
+        return 0
+    fi
+
+    local dest="${FURY_MODELS_DIR}/${filename}"
+    local part="${dest}.part"
+    echo "Downloading ${filename} via IPv4 curl (resumable) -> ${dest}"
+    echo "    URL: ${url}"
+    # Force IPv4 (-4) to avoid llama.cpp / CloudFront IPv6 SYN-SENT stalls, with resumable progress bar
+    curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${part}" "${url}"
+    mv "${part}" "${dest}"
+    echo "[OK] Downloaded ${dest} ($(du -sh "${dest}" | awk '{print $1}'))"
+    RESOLVED_MODEL_PATH="${dest}"
+}
+
 build_server_cmd() {
     local profile="$1"
     local auto_fit="${2:-$FURY_AUTO_FIT}"
@@ -118,9 +164,10 @@ build_server_cmd() {
         qwen35)
             PROFILE_CTX="${QWEN35_CTX}"
             PROFILE_REASONING="true"
+            ensure_model_downloaded "${QWEN35_FILENAME}" "${QWEN35_URL}"
             local cpu_moe="${cpu_moe_override:-$QWEN35_CPU_MOE}"
             SERVER_ARGS+=(
-                -hf "${QWEN35_HF_REPO}"
+                -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN35_CTX}"
                 --reasoning-format deepseek
                 --reasoning-budget "${QWEN35_REASONING_BUDGET}"
@@ -141,9 +188,10 @@ build_server_cmd() {
         qwen35-fast)
             PROFILE_CTX="${QWEN35_FAST_CTX}"
             PROFILE_REASONING="false"
+            ensure_model_downloaded "${QWEN35_FAST_FILENAME}" "${QWEN35_FAST_URL}"
             local cpu_moe="${cpu_moe_override:-$QWEN35_FAST_CPU_MOE}"
             SERVER_ARGS+=(
-                -hf "${QWEN35_FAST_HF_REPO}"
+                -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN35_FAST_CTX}"
                 --reasoning-budget 0
                 --chat-template-kwargs '{"enable_thinking": false}'
@@ -163,9 +211,10 @@ build_server_cmd() {
         qwen3-coder)
             PROFILE_CTX="${QWEN3_CODER_CTX}"
             PROFILE_REASONING="false"
+            ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
             local cpu_moe="${cpu_moe_override:-$QWEN3_CODER_CPU_MOE}"
             SERVER_ARGS+=(
-                -hf "${QWEN3_CODER_HF_REPO}"
+                -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN3_CODER_CTX}"
                 --temp 0.7
                 --top-p 0.8
@@ -339,43 +388,22 @@ cmd_start() {
 
 cmd_pull() {
     local target="${1:-qwen35}"
-    local repos=()
     case "${target}" in
         qwen35|qwen35-fast)
-            repos=("${QWEN35_HF_REPO}")
+            ensure_model_downloaded "${QWEN35_FILENAME}" "${QWEN35_URL}"
             ;;
         qwen3-coder)
-            repos=("${QWEN3_CODER_HF_REPO}")
+            ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
             ;;
         both)
-            repos=("${QWEN35_HF_REPO}" "${QWEN3_CODER_HF_REPO}")
+            ensure_model_downloaded "${QWEN35_FILENAME}" "${QWEN35_URL}"
+            ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
             ;;
         *)
             echo "Usage: fury-llm pull <qwen35|qwen3-coder|both>" >&2
             exit 1
             ;;
     esac
-
-    for repo in "${repos[@]}"; do
-        echo "Pulling ${repo} into ${LLAMA_CACHE} (18-22 GB; updating size every 15s)..."
-        # Periodically print cache directory growth so downloads never look stuck.
-        (
-            while true; do
-                sleep 15
-                echo "    [cache] $(du -sh "${LLAMA_CACHE}" 2>/dev/null | awk '{print $1}') in ${LLAMA_CACHE}"
-            done
-        ) &
-        local mon_pid=$!
-        trap 'kill "${mon_pid}" 2>/dev/null || true' RETURN
-
-        # --single-turn + </dev/null guarantees llama-cli exits immediately after caching instead of waiting at an interactive '>' prompt.
-        "${LLAMA_CLI_BIN}" -hf "${repo}" -ngl 0 -c 512 -n 1 --single-turn --no-display-prompt -p "ok" </dev/null >/dev/null
-
-        kill "${mon_pid}" 2>/dev/null || true
-        wait "${mon_pid}" 2>/dev/null || true
-        trap - RETURN
-        echo "[OK] Cached ${repo}"
-    done
 }
 
 cmd_status() {
@@ -516,19 +544,19 @@ cmd_models() {
     cat << EOF
 Configured profiles (override in ${OVERRIDES_FILE}):
 
-  qwen35       ${QWEN35_HF_REPO}
+  qwen35       ${QWEN35_FILENAME}
                ctx=${QWEN35_CTX}, --n-cpu-moe=${QWEN35_CPU_MOE}, reasoning_budget=${QWEN35_REASONING_BUDGET}
                Best for: debugging tracebacks, multi-step reasoning, agentic edits.
 
-  qwen35-fast  ${QWEN35_FAST_HF_REPO}
+  qwen35-fast  ${QWEN35_FAST_FILENAME}
                ctx=${QWEN35_FAST_CTX}, --n-cpu-moe=${QWEN35_FAST_CPU_MOE}, thinking=OFF
                Best for: instant Q&A and fast tool loops (reuses qwen35 GGUF).
 
-  qwen3-coder  ${QWEN3_CODER_HF_REPO}
+  qwen3-coder  ${QWEN3_CODER_FILENAME}
                ctx=${QWEN3_CODER_CTX}, --n-cpu-moe=${QWEN3_CODER_CPU_MOE}, non-thinking coder MoE
                Best for: fast pure code edits with zero thinking-token overhead.
 
-Cache dir:     ${LLAMA_CACHE}
+Models dir:    ${FURY_MODELS_DIR} (also checks ${LLAMA_CACHE})
 Active alias:  ${FURY_ALIAS} (http://${FURY_HOST}:${FURY_PORT}/v1)
 EOF
 }
