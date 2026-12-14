@@ -127,7 +127,24 @@ QWEN35_CTX=65536
 
 ## Troubleshooting
 
-- **Roo Code gets a connection refused error from Windows:** Ensure `.wslconfig` has `localhostForwarding=true` (done by `setup.ps1`) and run `fury-llm status` inside WSL to verify `llama-server` is running.
+### Existing `llama-server` squatting on port 8080 (`verify` shows wrong model alias or no CUDA in log)
+If an older `llama-server` (in WSL or on Windows via `localhostForwarding`) is already listening on port `8080`, `fury-llm` will refuse to start (or `verify` will report that `local-coder` is missing from `/v1/models` and CUDA is missing from the log). Run this in WSL to stop any old server, update `fury-llm`, and start/verify the real Blackwell `sm_120` server:
+
+```bash
+# 1. Stop any old llama-server (both WSL and Windows)
+fury-llm stop || true
+pkill -f llama-server 2>/dev/null || true
+taskkill.exe /IM llama-server.exe /F 2>/dev/null || true
+
+# 2. Pull the latest fury-llm CLI
+cd ~/fury-llm-setup && git pull && cp wsl/fury-llm ~/.local/share/fury-llm/fury-llm
+
+# 3. Start the real Blackwell sm_120 server and verify
+fury-llm start qwen35
+fury-llm verify
+```
+
+- **Roo Code gets a connection refused error from Windows:** Ensure `.wslconfig` has `localhostForwarding=true` (written automatically during setup) and run `fury-llm status` inside WSL to verify `llama-server` is running.
 - **First start seems to take a long time:** The first run of a profile downloads ~18–22 GB from HuggingFace into `~/models/llama-cache`. Run `fury-llm logs -f` in another WSL terminal to watch download progress.
 - **Low tok/s (<10 tok/s):** Run `fury-llm verify` to confirm CUDA is active with no FlashAttention KV fallback warnings, then run `fury-llm tune qwen35` while heavy browser tabs are closed.
 - **Want even snappier responses for quick edits:** Switch instantly with `fury-llm start qwen35-fast` (disables `<think>` using the same GGUF) or `fury-llm start qwen3-coder`.
