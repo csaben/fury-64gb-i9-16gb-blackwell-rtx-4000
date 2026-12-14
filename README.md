@@ -87,7 +87,36 @@ fury-llm logs -f             # Live llama-server logs (useful during first GGUF 
 fury-llm stop                # Stop background server
 fury-llm opencode            # Start server if needed, then launch OpenCode TUI
 fury-llm models              # Print profile details & overrides path
+
+# Local Qwen3-ASR dictation server (100% CPU, 0 MB VRAM)
+fury-llm asr start 0.6b      # Start Qwen3-ASR 0.6B INT8 (~1.5 GB RAM, fastest)
+fury-llm asr start 1.7b      # Start Qwen3-ASR 1.7B INT8 (~3.5 GB RAM, highest accuracy)
+fury-llm asr status          # Check ASR PID & health
+fury-llm asr test            # Test live transcription against /v1/audio/transcriptions
+fury-llm asr stop            # Stop ASR server
 ```
+
+---
+
+## Local Voice Dictation (Qwen3-ASR + `sucklesswhispr`)
+
+Run **Qwen3-ASR** 100% on CPU RAM (**0 MB VRAM**, ~1.5–4 GB RAM out of your 48 GB WSL2 cap) right next to `Qwen3.5-35B-A3B` — zero VRAM contention.
+
+### 1. Start the local Qwen3-ASR server (one line in WSL)
+```bash
+cd ~/fury-llm-setup && git pull && bash wsl/setup-asr.sh
+```
+*(Pass `--1.7b` instead of default `0.6b` for higher accuracy: `bash wsl/setup-asr.sh --1.7b`.)*
+
+This installs a tiny CPU-only `sherpa-onnx` venv (~25 MB, no PyTorch/CUDA), downloads Qwen3-ASR INT8, starts **`http://127.0.0.1:8001/v1/audio/transcriptions`**, verifies it on real speech, and pre-writes `%APPDATA%\sucklesswhispr\settings.json`.
+
+### 2. Grab `sucklesswhispr` on Windows (per-user installer, no admin required)
+- Download **`sucklesswhispr Setup 0.1.0.exe`** from **[GitHub Releases (`sucklesswhispr-v0.1.0`)](https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/releases/tag/sucklesswhispr-v0.1.0)** and run it on Windows.
+- Open **Settings → Speech-to-Text → Self-Hosted** (already pre-filled if WSL interop succeeded):
+  - **Base URL:** `http://127.0.0.1:8001/v1`
+  - **Model:** `qwen3-asr-0.6b` *(or `qwen3-asr-1.7b`)*
+  - **API Key:** *(leave blank)*
+- *(Optional)* For LLM text cleanup, point **Language Models → Self-Hosted** at `http://127.0.0.1:8080/v1` (model `local-coder`).
 
 ### Automatic OOM Safety Net
 Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined, `fury-llm` defaults to `--fit off -ngl 99 --n-cpu-moe <N>`. If Windows desktop apps (browsers, Electron apps) consume extra VRAM and trigger an OOM on startup, `fury-llm start` automatically retries with `--fit on --fit-target 1024`. You can also force auto-fit anytime via `fury-llm start qwen35 --auto-fit`.
@@ -105,7 +134,9 @@ Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined
 | `configs/models.env` | Tuned `Qwen3.5-35B-A3B` and `Qwen3-Coder-30B-A3B` Unsloth `UD-Q4_K_XL` profiles + sampling parameters |
 | `configs/opencode.json` | OpenCode provider wired to `http://127.0.0.1:8080/v1` with `tool_call: true`, `output: 16384` |
 | `configs/roo-code-settings.json` | Importable Roo Code profiles (`fury-local-coder` 64k / `fury-local-coder-32k`) with `maxTokens: 16384` |
-| `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`) |
+| `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`, `asr`) |
+| `wsl/setup-asr.sh` | One-line WSL2 setup for local CPU Qwen3-ASR (`sherpa-onnx`, 0 MB VRAM) + `sucklesswhispr` settings pre-wire |
+| `wsl/asr-server.py` | Minimal persistent OpenAI `/v1/audio/transcriptions` server for Qwen3-ASR on CPU |
 | `wsl/verify.py` | Zero-dependency Python end-to-end verification suite (CUDA log scan, `/health`, non-truncated traceback fix, real OpenAI `tool_calls` round-trip, tok/s) |
 
 ---

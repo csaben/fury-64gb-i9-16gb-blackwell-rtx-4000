@@ -12,6 +12,15 @@ PID_FILE="${STATE_DIR}/llama-server.pid"
 PROFILE_FILE="${STATE_DIR}/active-profile"
 LOG_FILE="${STATE_DIR}/llama-server.log"
 
+ASR_PID_FILE="${STATE_DIR}/asr-server.pid"
+ASR_PROFILE_FILE="${STATE_DIR}/asr-active-profile"
+ASR_LOG_FILE="${STATE_DIR}/asr-server.log"
+ASR_VENV_PYTHON="${INSTALL_DIR}/asr-venv/bin/python"
+ASR_SERVER_SCRIPT="${INSTALL_DIR}/asr-server.py"
+if [[ ! -f "${ASR_SERVER_SCRIPT}" ]]; then
+    ASR_SERVER_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/asr-server.py"
+fi
+
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
 
 # Load defaults from installed models.env (or repo fallback if run directly from checkout)
@@ -561,9 +570,251 @@ Active alias:  ${FURY_ALIAS} (http://${FURY_HOST}:${FURY_PORT}/v1)
 EOF
 }
 
+# ---------------------------------------------------------------------------
+# Local Qwen3-ASR (CPU-only via sherpa-onnx, 0 MB VRAM)
+# ---------------------------------------------------------------------------
+asr_is_running() {
+    if [[ -f "${ASR_PID_FILE}" ]]; then
+        local pid
+        pid=$(cat "${ASR_PID_FILE}" 2>/dev/null || true)
+        if [[ -n "${pid}" ]] && kill -0 "${pid}" 2>/dev/null; then
+            return 0
+        fi
+    fi
+    return 1
+}
+
+ensure_asr_model() {
+    local variant="${1:-0.6b}"
+    mkdir -p "${FURY_ASR_MODELS_DIR}"
+    case "${variant}" in
+        0.6b|0.6B|small)
+            ASR_RESOLVED_DIR="${ASR_06B_DIR}"
+            ASR_MODEL_ID="qwen3-asr-0.6b"
+            if [[ -f "${ASR_RESOLVED_DIR}/encoder.int8.onnx" && -f "${ASR_RESOLVED_DIR}/decoder.int8.onnx" ]]; then
+                return 0
+            fi
+            local archive="${FURY_ASR_MODELS_DIR}/${ASR_06B_ARCHIVE}"
+            echo "Downloading Qwen3-ASR 0.6B INT8 (~700 MB) -> ${archive}"
+            curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${archive}.part" "${ASR_06B_URL}"
+            mv "${archive}.part" "${archive}"
+            echo "Extracting ${archive}..."
+            tar -xjf "${archive}" -C "${FURY_ASR_MODELS_DIR}"
+            rm -f "${archive}"
+            echo "[OK] Ready at ${ASR_RESOLVED_DIR}"
+            ;;
+        1.7b|1.7B|large)
+            ASR_RESOLVED_DIR="${ASR_17B_DIR}"
+            ASR_MODEL_ID="qwen3-asr-1.7b"
+            if [[ -f "${ASR_RESOLVED_DIR}/encoder.int8.onnx" && -f "${ASR_RESOLVED_DIR}/decoder.int8.onnx.data" ]]; then
+                return 0
+            fi
+            mkdir -p "${ASR_RESOLVED_DIR}/tokenizer"
+            local base="https://huggingface.co/${ASR_17B_REPO}/resolve/main"
+            local files=(
+                "conv_frontend.onnx"
+                "encoder.int8.onnx"
+                "decoder.int8.onnx"
+                "decoder.int8.onnx.data"
+                "tokenizer/config.json"
+                "tokenizer/generation_config.json"
+                "tokenizer/merges.txt"
+                "tokenizer/tokenizer_config.json"
+                "tokenizer/vocab.json"
+            )
+            echo "Downloading Qwen3-ASR 1.7B INT8 (~2.3 GB) from ${ASR_17B_REPO}..."
+            for rel in "${files[@]}"; do
+                local dst="${ASR_RESOLVED_DIR}/${rel}"
+                if [[ ! -s "${dst}" ]]; then
+                    echo "    -> ${rel}"
+                    curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${dst}.part" "${base}/${rel}"
+                    mv "${dst}.part" "${dst}"
+                fi
+            done
+            echo "[OK] Ready at ${ASR_RESOLVED_DIR}"
+            ;;
+        *)
+            echo "Unknown ASR model '${variant}'. Valid options: 0.6b, 1.7b" >&2
+            return 1
+            ;;
+    esac
+}
+
+cmd_asr_stop() {
+    if asr_is_running; then
+        local pid
+        pid=$(cat "${ASR_PID_FILE}")
+        echo "Stopping Qwen3-ASR server (PID ${pid})..."
+        kill "${pid}" 2>/dev/null || true
+        for _ in $(seq 1 15); do
+            if ! kill -0 "${pid}" 2>/dev/null; then
+                break
+            fi
+            sleep 0.3
+        done
+        if kill -0 "${pid}" 2>/dev/null; then
+            kill -9 "${pid}" 2>/dev/null || true
+        fi
+        rm -f "${ASR_PID_FILE}" "${ASR_PROFILE_FILE}"
+        echo "Stopped."
+    else
+        rm -f "${ASR_PID_FILE}" "${ASR_PROFILE_FILE}"
+        echo "Qwen3-ASR server is not running."
+    fi
+}
+
+cmd_asr_start() {
+    local variant="0.6b"
+    local foreground=0
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            0.6b|0.6B|small|1.7b|1.7B|large)
+                variant="$1"
+                shift
+                ;;
+            --fg)
+                foreground=1
+                shift
+                ;;
+            *)
+                echo "Unknown asr start option: $1" >&2
+                exit 1
+                ;;
+        esac
+    done
+
+    if [[ ! -x "${ASR_VENV_PYTHON}" ]]; then
+        echo "[ERR] ASR venv not installed yet. Run: bash ~/fury-llm-setup/wsl/setup-asr.sh" >&2
+        exit 1
+    fi
+
+    if asr_is_running; then
+        cmd_asr_stop
+    fi
+
+    if curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null | grep -q '"status"'; then
+        echo "[ERR] Another service is already listening on http://${FURY_ASR_HOST}:${FURY_ASR_PORT}!" >&2
+        return 1
+    fi
+
+    ensure_asr_model "${variant}"
+
+    local args=(
+        "${ASR_SERVER_SCRIPT}"
+        --model-dir "${ASR_RESOLVED_DIR}"
+        --model-id "${ASR_MODEL_ID}"
+        --host "${FURY_ASR_HOST}"
+        --port "${FURY_ASR_PORT}"
+        --threads "${FURY_ASR_THREADS}"
+    )
+
+    echo "Starting Qwen3-ASR (${ASR_MODEL_ID}, CPU-only, 0 MB VRAM) on http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1 ..."
+    if [[ "${foreground}" -eq 1 ]]; then
+        echo "${ASR_MODEL_ID}" > "${ASR_PROFILE_FILE}"
+        exec "${ASR_VENV_PYTHON}" "${args[@]}"
+    fi
+
+    : > "${ASR_LOG_FILE}"
+    nohup "${ASR_VENV_PYTHON}" "${args[@]}" > "${ASR_LOG_FILE}" 2>&1 &
+    local pid=$!
+    echo "${pid}" > "${ASR_PID_FILE}"
+    echo "${ASR_MODEL_ID}" > "${ASR_PROFILE_FILE}"
+
+    for _ in $(seq 1 90); do
+        if ! kill -0 "${pid}" 2>/dev/null; then
+            echo "[ERR] asr-server exited prematurely! Log:" >&2
+            tail -n 30 "${ASR_LOG_FILE}" >&2 || true
+            rm -f "${ASR_PID_FILE}" "${ASR_PROFILE_FILE}"
+            return 1
+        fi
+        if curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; then
+            echo "[OK] Qwen3-ASR ready at http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions (model: ${ASR_MODEL_ID})"
+            return 0
+        fi
+        sleep 1
+    done
+
+    echo "[ERR] Timed out waiting for asr-server. Check: fury-llm asr logs" >&2
+    return 1
+}
+
+cmd_asr_status() {
+    if asr_is_running; then
+        local pid profile
+        pid=$(cat "${ASR_PID_FILE}")
+        profile=$(cat "${ASR_PROFILE_FILE}" 2>/dev/null || echo "unknown")
+        echo "ASR Status: RUNNING (PID ${pid})"
+        echo "ASR Model:  ${profile} (CPU-only, 0 MB VRAM)"
+        echo "ASR URL:    http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1"
+        echo "ASR Health: $(curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null || echo 'unreachable')"
+    else
+        echo "ASR Status: STOPPED"
+    fi
+    echo "ASR Log:    ${ASR_LOG_FILE}"
+}
+
+cmd_asr_logs() {
+    if [[ ! -f "${ASR_LOG_FILE}" ]]; then
+        echo "No ASR log file yet at ${ASR_LOG_FILE}"
+        exit 0
+    fi
+    if [[ "${1:-}" == "-f" ]]; then
+        tail -n 60 -f "${ASR_LOG_FILE}"
+    else
+        tail -n 60 "${ASR_LOG_FILE}"
+    fi
+}
+
+cmd_asr_test() {
+    local wav="${1:-}"
+    if [[ -z "${wav}" && -f "${ASR_06B_DIR}/test_wavs/0.wav" ]]; then
+        wav="${ASR_06B_DIR}/test_wavs/0.wav"
+    fi
+
+    local tmp_wav=""
+    if [[ -z "${wav}" ]]; then
+        tmp_wav="/tmp/fury-asr-silence.wav"
+        python3 - "${tmp_wav}" << 'PY'
+import sys, wave
+with wave.open(sys.argv[1], "wb") as wf:
+    wf.setnchannels(1)
+    wf.setsampwidth(2)
+    wf.setframerate(16000)
+    wf.writeframes(b"\x00\x00" * 16000)
+PY
+        wav="${tmp_wav}"
+    fi
+
+    echo "Testing POST http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions with ${wav}..."
+    local t0 t1 resp
+    t0=$(date +%s%3N)
+    resp=$(curl -fsS -X POST "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions" \
+        -F "file=@${wav}" \
+        -F "response_format=json")
+    t1=$(date +%s%3N)
+    [[ -n "${tmp_wav}" ]] && rm -f "${tmp_wav}"
+    echo "[OK] Response in $((t1 - t0)) ms: ${resp}"
+}
+
+cmd_asr() {
+    local sub="${1:-status}"
+    shift || true
+    case "${sub}" in
+        start)  cmd_asr_start "$@" ;;
+        stop)   cmd_asr_stop "$@" ;;
+        status) cmd_asr_status "$@" ;;
+        logs)   cmd_asr_logs "$@" ;;
+        test)   cmd_asr_test "$@" ;;
+        *)
+            echo "Usage: fury-llm asr <start [0.6b|1.7b] [--fg]|stop|status|logs [-f]|test [wav]>" >&2
+            exit 1
+            ;;
+    esac
+}
+
 usage() {
     cat << 'EOF'
-fury-llm - Local llama.cpp manager for HP ZBook Fury (16GB Blackwell + 64GB RAM)
+fury-llm - Local llama.cpp + Qwen3-ASR manager for HP ZBook Fury (16GB Blackwell + 64GB RAM)
 
 Usage:
   fury-llm start [qwen35|qwen35-fast|qwen3-coder] [--auto-fit] [--cpu-moe N] [--fg]
@@ -575,6 +826,8 @@ Usage:
   fury-llm verify                        Prove CUDA kernels, tok/s, reasoning, and tool calls
   fury-llm opencode [args...]            Ensure server is up and launch OpenCode TUI
   fury-llm models                        Show configured profiles & overrides
+  fury-llm asr start [0.6b|1.7b]         Start local CPU Qwen3-ASR on http://127.0.0.1:8001/v1
+  fury-llm asr <stop|status|logs|test>   Manage & test local Qwen3-ASR dictation server
 EOF
 }
 
@@ -588,6 +841,7 @@ case "${1:-help}" in
     verify)   shift; cmd_verify "$@" ;;
     opencode) shift; cmd_opencode "$@" ;;
     models)   shift; cmd_models "$@" ;;
+    asr)      shift; cmd_asr "$@" ;;
     -h|--help|help) usage ;;
     *)
         echo "Unknown command: $1" >&2
