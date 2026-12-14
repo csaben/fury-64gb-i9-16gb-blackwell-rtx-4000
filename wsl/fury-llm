@@ -343,9 +343,23 @@ cmd_pull() {
     esac
 
     for repo in "${repos[@]}"; do
-        echo "Pulling ${repo} into ${LLAMA_CACHE}..."
-        # Run minimal 1-token CPU-only load to trigger llama.cpp's native HuggingFace cache download cleanly.
-        "${LLAMA_CLI_BIN}" -hf "${repo}" -ngl 0 -c 512 -n 1 --no-display-prompt -p "ok" >/dev/null
+        echo "Pulling ${repo} into ${LLAMA_CACHE} (18-22 GB; updating size every 15s)..."
+        # Periodically print cache directory growth so downloads never look stuck.
+        (
+            while true; do
+                sleep 15
+                echo "    [cache] $(du -sh "${LLAMA_CACHE}" 2>/dev/null | awk '{print $1}') in ${LLAMA_CACHE}"
+            done
+        ) &
+        local mon_pid=$!
+        trap 'kill "${mon_pid}" 2>/dev/null || true' RETURN
+
+        # --single-turn + </dev/null guarantees llama-cli exits immediately after caching instead of waiting at an interactive '>' prompt.
+        "${LLAMA_CLI_BIN}" -hf "${repo}" -ngl 0 -c 512 -n 1 --single-turn --no-display-prompt -p "ok" </dev/null >/dev/null
+
+        kill "${mon_pid}" 2>/dev/null || true
+        wait "${mon_pid}" 2>/dev/null || true
+        trap - RETURN
         echo "[OK] Cached ${repo}"
     done
 }
