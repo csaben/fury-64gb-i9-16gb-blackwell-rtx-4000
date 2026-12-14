@@ -286,6 +286,20 @@ cmd_start() {
         cmd_stop
     fi
 
+    # Guard against an unmanaged/old llama-server (in WSL or Windows via localhostForwarding)
+    # already squatting on FURY_PORT, which would otherwise fool /health checks!
+    if curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; then
+        local existing_models
+        existing_models=$(curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/v1/models" 2>/dev/null || true)
+        echo "[ERR] Another server is ALREADY listening on http://${FURY_HOST}:${FURY_PORT}!" >&2
+        echo "      Existing /v1/models: ${existing_models:-unknown}" >&2
+        echo "      Stop your old llama-server first:" >&2
+        echo "        - If running in WSL:     pkill -f llama-server" >&2
+        echo "        - If running on Windows: taskkill.exe /IM llama-server.exe /F" >&2
+        echo "      Then re-run: fury-llm start ${profile}" >&2
+        return 1
+    fi
+
     build_server_cmd "${profile}" "${auto_fit}" "${cpu_moe_override}"
     sync_opencode_context "${PROFILE_CTX}" "${PROFILE_REASONING}"
 
