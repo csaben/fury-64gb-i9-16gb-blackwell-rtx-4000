@@ -1,0 +1,13 @@
+# Target: HP ZBook Fury (Intel i9 / Ultra 9, 64GB RAM, 16GB RTX PRO 4000 Blackwell)
+# Installed to %USERPROFILE%\.wslconfig by setup.ps1
+# Note: Default WSL2 caps Linux RAM at 50% (32GB); raising to 48GB leaves 16GB for Windows + VS Code
+# while giving llama.cpp plenty of DDR5 headroom for MoE expert offloading and OS page cache.
+
+[wsl2]
+memory=48GB
+swap=8GB
+localhostForwarding=true
+
+[experimental]
+autoMemoryReclaim=gradual
+sparseVhd=true

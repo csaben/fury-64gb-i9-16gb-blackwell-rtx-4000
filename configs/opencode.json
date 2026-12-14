@@ -1,0 +1,27 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "llama.cpp": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "llama-server (Fury local)",
+      "options": {
+        "baseURL": "http://127.0.0.1:8080/v1",
+        "apiKey": "local-not-needed"
+      },
+      "models": {
+        "local-coder": {
+          "name": "Fury Active Local Model (Qwen3.5 / Qwen3-Coder)",
+          "tool_call": true,
+          "reasoning": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          }
+        }
+      }
+    }
+  },
+  "model": "llama.cpp/local-coder",
+  "small_model": "llama.cpp/local-coder",
+  "default_agent": "build"
+}

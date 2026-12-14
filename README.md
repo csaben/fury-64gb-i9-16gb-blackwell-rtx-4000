@@ -1,0 +1,122 @@
+# Local Coding Stack for HP ZBook Fury (64GB RAM · i9/Ultra 9 · 16GB RTX PRO 4000 Blackwell)
+
+One-shot Windows + WSL2 setup for fast, non-truncating local codebase debugging and editing with **Qwen3.5-35B-A3B** and **Qwen3-Coder-30B-A3B**, wired cleanly into both **Roo Code** (VS Code) and **OpenCode TUI** (WSL2).
+
+---
+
+## Quickstart (on the ZBook Fury)
+
+1. Ensure the latest NVIDIA Windows driver and WSL2 Ubuntu (`wsl --install -d Ubuntu-24.04`) are installed.
+2. Open PowerShell or Command Prompt on Windows, clone this repo, and run the single setup script (`setup.cmd` bypasses PowerShell execution policy automatically):
+
+```powershell
+git clone https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000.git
+cd fury-64gb-i9-16gb-blackwell-rtx-4000
+
+# One-shot: sets 48GB WSL RAM, builds llama.cpp natively for Blackwell (sm_120),
+# installs Roo Code + Remote-WSL + OpenCode TUI, fetches Qwen3.5-35B-A3B if not cached,
+# starts llama-server, and runs end-to-end verification:
+.\setup.cmd
+
+# Optional: pre-download BOTH Qwen3.5-35B-A3B and Qwen3-Coder-30B-A3B right away:
+.\setup.cmd -Model both
+```
+
+### What to do in VS Code (WSL) once setup finishes
+
+1. **Open your project in VS Code (WSL):**
+   - Click the blue **`><`** icon in VS Code's bottom-left corner → **Connect to WSL** → open your repo folder (or from WSL terminal run `code .`).
+2. **Try Roo Code (VS Code sidebar, one-time 2-click import):**
+   - Click the **Roo Code** icon in the VS Code sidebar → **Settings (gear icon)** → scroll to bottom → **Import Settings**.
+   - Pick `configs\roo-code-settings.json` from this repo.
+   - Start pasting tracebacks or asking it to inspect/fix files — it talks to `http://127.0.0.1:8080/v1` with `maxTokens: 16384`.
+3. **Try OpenCode TUI (VS Code's WSL terminal):**
+   - Already pre-configured at `~/.config/opencode/opencode.json`.
+   - Open VS Code's integrated WSL terminal (`Ctrl+\``) inside your project and run:
+     ```bash
+     fury-llm opencode
+     ```
+4. **Switch models anytime** (downloads automatically if not cached yet; both Roo Code & OpenCode follow automatically with zero config changes):
+   ```bash
+   fury-llm start qwen3-coder   # Dedicated non-thinking coder MoE (auto-fetches on first run)
+   fury-llm start qwen35        # Qwen3.5-35B-A3B (tuned thinking)
+   fury-llm start qwen35-fast   # Qwen3.5-35B-A3B (instant non-thinking)
+   fury-llm tune qwen35         # Optional: benchmark & save fastest VRAM/RAM split on your Fury
+   ```
+
+---
+
+## Why the old Continue v2 + `llama.cpp` setup cut off after 50s
+
+1. **Thinking tokens ate `max_tokens`:** Qwen3.5 thinks inside `<think>...</think>` by default. Continue's default output cap (`2048`–`4096`) includes reasoning tokens, so it burned ~50s thinking, emitted two sentences (*"the crash happens at X, so the real question is why..."*), and hit `max_tokens` right before answering or calling a tool.
+2. **Broken tool-call / reasoning handoff:** Without `--jinja` and `--reasoning-format deepseek` (and with Continue's flaky `reasoning_content` + tool-call handling), structured tool calls get dropped or swallowed, leaving the chat stopped mid-investigation.
+3. **Suboptimal Blackwell + 16GB VRAM layout:**
+   - Generic prebuilt `llama.cpp` binaries often lack native Blackwell (`sm_120`) SASS kernels and `-DGGML_CUDA_FA_ALL_QUANTS=ON` (causing silent 10–30x FlashAttention fallbacks with quantized KV caches).
+   - Both 30B–35B MoE models (~18–22GB at 4-bit) spill out of 16GB VRAM. Putting hot attention layers & KV cache in the 16GB GPU and spilling only MoE routed experts (`--n-cpu-moe`) into the 64GB DDR5 RAM (with `.wslconfig` raised from 32GB default to 48GB) keeps token generation responsive.
+
+---
+
+## Daily Commands (inside WSL2)
+
+All profiles expose the same OpenAI model alias (`local-coder` on `http://127.0.0.1:8080/v1`), so switching backend models works immediately in both Roo Code and OpenCode without touching UI settings:
+
+```bash
+# Switch models / modes
+fury-llm start qwen35        # Qwen3.5-35B-A3B (64k ctx, thinking enabled, reasoning_budget=2048)
+fury-llm start qwen35-fast   # Qwen3.5-35B-A3B (64k ctx, thinking OFF — instant replies, reuses same GGUF)
+fury-llm start qwen3-coder   # Qwen3-Coder-30B-A3B (32k ctx, dedicated non-thinking coding MoE)
+
+# Auto-tune & verify on the Fury hardware
+fury-llm tune qwen35         # Benchmarks --n-cpu-moe ladder on your live VRAM and saves the fastest stable split
+fury-llm tune qwen3-coder    # Same for Qwen3-Coder
+fury-llm verify              # Proves CUDA active, zero FA fallback, non-truncated traceback fix, and OpenAI tool_calls
+
+# Operations
+fury-llm status              # PID, active profile, VRAM usage, /health
+fury-llm logs -f             # Live llama-server logs (useful during first GGUF download)
+fury-llm stop                # Stop background server
+fury-llm opencode            # Start server if needed, then launch OpenCode TUI
+fury-llm models              # Print profile details & overrides path
+```
+
+### Automatic OOM Safety Net
+Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined, `fury-llm` defaults to `--fit off -ngl 99 --n-cpu-moe <N>`. If Windows desktop apps (browsers, Electron apps) consume extra VRAM and trigger an OOM on startup, `fury-llm start` automatically retries with `--fit on --fit-target 1024`. You can also force auto-fit anytime via `fury-llm start qwen35 --auto-fit`.
+
+---
+
+## Repo Layout
+
+| Path | Purpose |
+| --- | --- |
+| `setup.ps1` | Windows entrypoint: checks GPU/WSL2, installs `.wslconfig`, installs Remote-WSL & Roo Code extensions, triggers WSL build & verification |
+| `configs/wslconfig.template` | Raises WSL2 RAM cap to `48GB` (of 64GB), enables `localhostForwarding=true` and gradual memory reclaim |
+| `configs/models.env` | Tuned `Qwen3.5-35B-A3B` and `Qwen3-Coder-30B-A3B` Unsloth `UD-Q4_K_XL` profiles + sampling parameters |
+| `configs/opencode.json` | OpenCode provider wired to `http://127.0.0.1:8080/v1` with `tool_call: true`, `output: 16384` |
+| `configs/roo-code-settings.json` | Importable Roo Code profiles (`fury-local-coder` 64k / `fury-local-coder-32k`) with `maxTokens: 16384` |
+| `wsl/setup-wsl.sh` | Installs WSL CUDA Toolkit (toolkit-only, never touches Windows GPU driver), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
+| `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`) |
+| `wsl/verify.py` | Zero-dependency Python end-to-end verification suite (CUDA log scan, `/health`, non-truncated traceback fix, real OpenAI `tool_calls` round-trip, tok/s) |
+
+---
+
+## Tuning & Overrides
+
+Edit `~/.config/fury-llm/overrides.env` (created automatically by `fury-llm tune`) to customize anything without modifying the repo:
+
+```bash
+# Example ~/.config/fury-llm/overrides.env
+QWEN35_CPU_MOE=18
+QWEN35_REASONING_BUDGET=3072
+QWEN35_CTX=65536
+# Or try the slightly smaller IQ4_XS quant to fit even more experts in 16GB VRAM:
+# QWEN35_HF_REPO="unsloth/Qwen3.5-35B-A3B-GGUF:UD-IQ4_XS"
+```
+
+---
+
+## Troubleshooting
+
+- **Roo Code gets a connection refused error from Windows:** Ensure `.wslconfig` has `localhostForwarding=true` (done by `setup.ps1`) and run `fury-llm status` inside WSL to verify `llama-server` is running.
+- **First start seems to take a long time:** The first run of a profile downloads ~18–22 GB from HuggingFace into `~/models/llama-cache`. Run `fury-llm logs -f` in another WSL terminal to watch download progress.
+- **Low tok/s (<10 tok/s):** Run `fury-llm verify` to confirm CUDA is active with no FlashAttention KV fallback warnings, then run `fury-llm tune qwen35` while heavy browser tabs are closed.
+- **Want even snappier responses for quick edits:** Switch instantly with `fury-llm start qwen35-fast` (disables `<think>` using the same GGUF) or `fury-llm start qwen3-coder`.

@@ -1,0 +1,41 @@
+{
+  "providerProfiles": {
+    "currentApiConfigName": "fury-local-coder",
+    "apiConfigs": {
+      "fury-local-coder": {
+        "apiProvider": "openai",
+        "openAiBaseUrl": "http://127.0.0.1:8080/v1",
+        "openAiApiKey": "local-not-needed",
+        "openAiModelId": "local-coder",
+        "openAiCustomModelInfo": {
+          "contextWindow": 65536,
+          "maxTokens": 16384,
+          "supportsImages": false,
+          "supportsPromptCache": true,
+          "inputPrice": 0,
+          "outputPrice": 0
+        },
+        "modelTemperature": 0.6,
+        "diffEnabled": true,
+        "todoListEnabled": true
+      },
+      "fury-local-coder-32k": {
+        "apiProvider": "openai",
+        "openAiBaseUrl": "http://127.0.0.1:8080/v1",
+        "openAiApiKey": "local-not-needed",
+        "openAiModelId": "local-coder",
+        "openAiCustomModelInfo": {
+          "contextWindow": 32768,
+          "maxTokens": 12288,
+          "supportsImages": false,
+          "supportsPromptCache": true,
+          "inputPrice": 0,
+          "outputPrice": 0
+        },
+        "modelTemperature": 0.6,
+        "diffEnabled": true,
+        "todoListEnabled": true
+      }
+    }
+  }
+}
