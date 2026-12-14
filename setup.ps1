@@ -156,7 +156,7 @@ if ($LASTEXITCODE -ne 0 -or [string]::IsNullOrWhiteSpace($wslRepoPath)) {
 }
 Write-Ok "WSL repo path: $wslRepoPath"
 
-$setupFlags = @("--model", $Model)
+$setupFlags = @("--model", $Model, "--skip-windows")
 if ($SkipVerify) {
     $setupFlags += "--skip-verify"
 }

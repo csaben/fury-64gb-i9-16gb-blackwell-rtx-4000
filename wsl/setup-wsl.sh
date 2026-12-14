@@ -18,6 +18,9 @@ LLAMA_SRC_DIR="${HOME}/src/llama.cpp"
 MODEL_CHOICE="qwen35"
 SKIP_VERIFY=0
 SKIP_BUILD=0
+SKIP_WINDOWS=0
+NEEDS_WSL_RESTART=0
+ROO_IMPORT_WIN_PATH=""
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
@@ -31,6 +34,10 @@ while [[ $# -gt 0 ]]; do
             ;;
         --skip-build)
             SKIP_BUILD=1
+            shift
+            ;;
+        --skip-windows)
+            SKIP_WINDOWS=1
             shift
             ;;
         *)
@@ -72,6 +79,64 @@ if [[ -z "${CUDA_ARCH}" || ! "${CUDA_ARCH}" =~ ^[0-9]+$ ]]; then
 fi
 
 ok "GPU: ${GPU_NAME} | VRAM: ${GPU_VRAM_MB} MiB | Compute Capability: ${COMPUTE_CAP_RAW:-unknown} (CMake arch=${CUDA_ARCH})"
+
+# ---------------------------------------------------------------------------
+# 1b. Optional Windows-side conveniences via WSL interop (zero Windows git/PS needed)
+# ---------------------------------------------------------------------------
+if [[ "${SKIP_WINDOWS}" -eq 0 ]]; then
+    log "Configuring Windows .wslconfig & VS Code extensions via WSL interop (non-fatal if blocked by IT)"
+    WIN_HOME_RAW=""
+    if command -v cmd.exe >/dev/null 2>&1; then
+        WIN_HOME_RAW=$(cmd.exe /c "echo %USERPROFILE%" 2>/dev/null | tr -d '\r' | tail -n1 || true)
+    fi
+    WIN_HOME_WSL=""
+    if [[ -n "${WIN_HOME_RAW}" && "${WIN_HOME_RAW}" != "%USERPROFILE%" ]] && command -v wslpath >/dev/null 2>&1; then
+        WIN_HOME_WSL=$(wslpath -u "${WIN_HOME_RAW}" 2>/dev/null || true)
+    fi
+
+    if [[ -n "${WIN_HOME_WSL}" && -d "${WIN_HOME_WSL}" ]]; then
+        WIN_WSLCONFIG="${WIN_HOME_WSL}/.wslconfig"
+        TEMPLATE_WSLCONFIG="${REPO_DIR}/configs/wslconfig.template"
+        if [[ -f "${WIN_WSLCONFIG}" ]] && cmp -s "${WIN_WSLCONFIG}" "${TEMPLATE_WSLCONFIG}"; then
+            ok "Windows .wslconfig already configured (${WIN_HOME_RAW}\\.wslconfig)."
+        else
+            if [[ -f "${WIN_WSLCONFIG}" ]]; then
+                cp "${WIN_WSLCONFIG}" "${WIN_WSLCONFIG}.bak.$(date +%Y%m%d-%H%M%S)" || true
+            fi
+            if cp "${TEMPLATE_WSLCONFIG}" "${WIN_WSLCONFIG}" 2>/dev/null; then
+                ok "Wrote 48GB WSL2 config to ${WIN_HOME_RAW}\\.wslconfig"
+                if [[ "${MEM_GB}" -lt 40 ]]; then
+                    NEEDS_WSL_RESTART=1
+                    warn "WSL currently sees ${MEM_GB} GB RAM. Run 'wsl --shutdown' in Windows Terminal/PowerShell once after setup finishes so the 48GB cap activates."
+                fi
+            else
+                warn "Could not write ${WIN_WSLCONFIG} (permissions/IT policy). You can copy configs/wslconfig.template manually if needed."
+            fi
+        fi
+
+        # Copy Roo Code settings JSON to Windows Downloads for 1-click import in VS Code
+        if [[ -d "${WIN_HOME_WSL}/Downloads" ]]; then
+            if cp "${REPO_DIR}/configs/roo-code-settings.json" "${WIN_HOME_WSL}/Downloads/roo-code-settings.json" 2>/dev/null; then
+                ROO_IMPORT_WIN_PATH="${WIN_HOME_RAW}\\Downloads\\roo-code-settings.json"
+                ok "Copied Roo Code import profile to ${ROO_IMPORT_WIN_PATH}"
+            fi
+        fi
+    else
+        warn "Could not resolve Windows %USERPROFILE% via WSL interop (skipping .wslconfig / Downloads copy)."
+    fi
+
+    if command -v code >/dev/null 2>&1; then
+        for ext in ms-vscode-remote.remote-wsl rooveterinaryinc.roo-cline; do
+            if code --install-extension "${ext}" --force >/dev/null 2>&1; then
+                ok "Installed VS Code extension: ${ext}"
+            else
+                warn "Could not auto-install VS Code extension ${ext}; install it from VS Code Marketplace."
+            fi
+        done
+    else
+        warn "'code' CLI not on WSL PATH. Install 'Remote - WSL' and 'Roo Code' from the VS Code Marketplace."
+    fi
+fi
 
 # ---------------------------------------------------------------------------
 # 2. System build dependencies
@@ -253,4 +318,36 @@ else
 fi
 
 echo ""
-ok "WSL2 setup complete!"
+echo "=================================================================="
+ok "WSL2 setup complete! Here is how to start coding in VS Code (WSL):"
+echo "=================================================================="
+echo ""
+if [[ "${NEEDS_WSL_RESTART}" -eq 1 ]]; then
+    echo "NOTE (one-time RAM boost): WSL currently sees ${MEM_GB} GB RAM."
+    echo "   Your .wslconfig was updated to 48 GB. When ready, run 'wsl --shutdown'"
+    echo "   in Windows PowerShell/CMD once, then reopen WSL and run: fury-llm start qwen35"
+    echo ""
+fi
+echo "1) Open your codebase in VS Code (WSL):"
+echo "   - In VS Code, click the blue '><' icon (bottom-left) -> 'Connect to WSL',"
+echo "     OR cd into your project in WSL and run:  code ."
+echo ""
+echo "2A) Try Roo Code (VS Code GUI agent - one-time 2-click import):"
+echo "   - Open Roo Code sidebar -> Settings (gear icon) -> scroll to bottom -> Import Settings."
+if [[ -n "${ROO_IMPORT_WIN_PATH}" ]]; then
+    echo "   - Select: ${ROO_IMPORT_WIN_PATH}"
+else
+    echo "   - Select: ${REPO_DIR}/configs/roo-code-settings.json"
+fi
+echo ""
+echo "2B) Try OpenCode TUI (inside VS Code's WSL terminal - already configured):"
+echo "   - Open a WSL terminal in any repo (or open a new shell so PATH reloads) and run:"
+echo "     source ~/.bashrc && fury-llm opencode"
+echo ""
+echo "3) Switch models or auto-tune anytime (auto-downloads if not cached):"
+echo "   fury-llm start qwen35        # Qwen3.5-35B-A3B (tuned thinking, budget 2048)"
+echo "   fury-llm start qwen35-fast   # Qwen3.5-35B-A3B (instant non-thinking)"
+echo "   fury-llm start qwen3-coder   # Qwen3-Coder-30B-A3B (fast dedicated coder)"
+echo "   fury-llm tune qwen35         # Benchmark & lock in fastest VRAM/MoE split"
+echo "   fury-llm verify              # Re-run CUDA + tok/s + non-truncation + tool_calls checks"
+echo ""

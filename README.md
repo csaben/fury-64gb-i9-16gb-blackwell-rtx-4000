@@ -4,23 +4,28 @@ One-shot Windows + WSL2 setup for fast, non-truncating local codebase debugging 
 
 ---
 
-## Quickstart (on the ZBook Fury)
+## Quickstart (100% inside WSL2 — no Windows `git` or PowerShell needed)
 
-1. Ensure the latest NVIDIA Windows driver and WSL2 Ubuntu (`wsl --install -d Ubuntu-24.04`) are installed.
-2. Open PowerShell or Command Prompt on Windows, clone this repo, and run the single setup script (`setup.cmd` bypasses PowerShell execution policy automatically):
+Open your **WSL2 Ubuntu** terminal on the ZBook Fury and run **one command**:
 
-```powershell
-git clone https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000.git
-cd fury-64gb-i9-16gb-blackwell-rtx-4000
-
-# One-shot: sets 48GB WSL RAM, builds llama.cpp natively for Blackwell (sm_120),
-# installs Roo Code + Remote-WSL + OpenCode TUI, fetches Qwen3.5-35B-A3B if not cached,
-# starts llama-server, and runs end-to-end verification:
-.\setup.cmd
-
-# Optional: pre-download BOTH Qwen3.5-35B-A3B and Qwen3-Coder-30B-A3B right away:
-.\setup.cmd -Model both
+```bash
+curl -fsSL https://raw.githubusercontent.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/main/wsl/bootstrap.sh | bash
 ```
+
+*(Want both `Qwen3.5-35B-A3B` and `Qwen3-Coder-30B-A3B` downloaded up front instead of on-demand? Pass `--model both`:)*
+```bash
+curl -fsSL https://raw.githubusercontent.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/main/wsl/bootstrap.sh | bash -s -- --model both
+```
+
+What that single WSL command does automatically:
+- Writes the 48GB `.wslconfig` to your Windows home directory via WSL interop (and reminds you if you need a one-time `wsl --shutdown` for the RAM boost)
+- Installs **Remote - WSL** and **Roo Code** into VS Code via WSL interop, and copies `roo-code-settings.json` straight into your Windows `Downloads` folder
+- Installs NVIDIA `cuda-toolkit` for WSL2 (toolkit-only, never touching the Windows GPU driver)
+- Compiles `llama.cpp` natively for your Blackwell GPU (`sm_120`) with FlashAttention all-quants
+- Installs **OpenCode TUI** + `~/.config/opencode/opencode.json` + the `fury-llm` CLI
+- Downloads `Qwen3.5-35B-A3B` (`UD-Q4_K_XL`) if not already cached, starts `llama-server`, and runs end-to-end verification (`fury-llm verify`)
+
+*(Alternative if you DO have git in Windows PowerShell: clone the repo on Windows and run `.\setup.cmd`.)*
 
 ### What to do in VS Code (WSL) once setup finishes
 
