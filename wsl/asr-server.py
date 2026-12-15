@@ -12,6 +12,7 @@ Endpoints:
 """
 
 import argparse
+import array
 import email.parser
 import email.policy
 import io
@@ -25,9 +26,13 @@ import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple, Union
 
-import numpy as np
+try:
+    import numpy as np
+except ImportError:
+    np = None  # type: ignore[assignment]
+
 import sherpa_onnx
 
 
@@ -69,8 +74,74 @@ def load_recognizer(model_dir: Path, num_threads: int, max_total_len: int, max_n
     return recognizer
 
 
-def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[np.ndarray, int]:
-    """Decode WAV directly via stdlib wave+numpy; fall back to ffmpeg for non-WAV formats."""
+AudioSamples = Union["np.ndarray", List[float]]
+
+
+def _pcm_bytes_to_float_samples(frames: bytes, sampwidth: int, channels: int, rate: int) -> Tuple[AudioSamples, int]:
+    if np is not None:
+        if sampwidth == 2:
+            arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
+        elif sampwidth == 4:
+            arr = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
+        elif sampwidth == 1:
+            arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
+        else:
+            raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+        if channels > 1:
+            arr = arr.reshape(-1, channels).mean(axis=1)
+
+        if rate != 16000 and arr.size > 0:
+            target_len = max(1, int(round(arr.size * 16000.0 / rate)))
+            x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
+            x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
+            arr = np.interp(x_new, x_old, arr).astype(np.float32)
+            rate = 16000
+
+        return np.ascontiguousarray(arr, dtype=np.float32), rate
+
+    # Pure-stdlib fallback (zero numpy dependency)
+    if sampwidth == 2:
+        raw = array.array("h")
+        raw.frombytes(frames)
+        if sys.byteorder != "little":
+            raw.byteswap()
+        floats = [v / 32768.0 for v in raw]
+    elif sampwidth == 4:
+        raw = array.array("i")
+        raw.frombytes(frames)
+        if sys.byteorder != "little":
+            raw.byteswap()
+        floats = [v / 2147483648.0 for v in raw]
+    elif sampwidth == 1:
+        floats = [(b - 128) / 128.0 for b in frames]
+    else:
+        raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
+
+    if channels > 1:
+        n = len(floats) // channels
+        floats = [sum(floats[i * channels : (i + 1) * channels]) / channels for i in range(n)]
+
+    if rate != 16000 and floats:
+        src_len = len(floats)
+        target_len = max(1, int(round(src_len * 16000.0 / rate)))
+        step = src_len / float(target_len)
+        resampled: List[float] = []
+        for i in range(target_len):
+            pos = i * step
+            idx = int(pos)
+            frac = pos - idx
+            a = floats[idx]
+            b = floats[min(idx + 1, src_len - 1)]
+            resampled.append(a + (b - a) * frac)
+        floats = resampled
+        rate = 16000
+
+    return floats, rate
+
+
+def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[AudioSamples, int]:
+    """Decode WAV directly via stdlib wave (using numpy if installed); fall back to ffmpeg for non-WAV formats."""
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
         try:
             with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
@@ -78,26 +149,7 @@ def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[np.ndarray, int]:
                 sampwidth = wf.getsampwidth()
                 rate = wf.getframerate()
                 frames = wf.readframes(wf.getnframes())
-            if sampwidth == 2:
-                arr = np.frombuffer(frames, dtype=np.int16).astype(np.float32) / 32768.0
-            elif sampwidth == 4:
-                arr = np.frombuffer(frames, dtype=np.int32).astype(np.float32) / 2147483648.0
-            elif sampwidth == 1:
-                arr = (np.frombuffer(frames, dtype=np.uint8).astype(np.float32) - 128.0) / 128.0
-            else:
-                raise ValueError(f"Unsupported WAV sample width: {sampwidth}")
-
-            if channels > 1:
-                arr = arr.reshape(-1, channels).mean(axis=1)
-
-            if rate != 16000 and arr.size > 0:
-                target_len = max(1, int(round(arr.size * 16000.0 / rate)))
-                x_old = np.linspace(0.0, 1.0, num=arr.size, endpoint=False)
-                x_new = np.linspace(0.0, 1.0, num=target_len, endpoint=False)
-                arr = np.interp(x_new, x_old, arr).astype(np.float32)
-                rate = 16000
-
-            return np.ascontiguousarray(arr, dtype=np.float32), rate
+            return _pcm_bytes_to_float_samples(frames, sampwidth, channels, rate)
         except Exception:
             pass
 
@@ -126,8 +178,7 @@ def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[np.ndarray, int]:
     if proc.returncode != 0:
         err_msg = proc.stderr.decode("utf-8", errors="replace").strip()
         raise ValueError(f"Audio decode failed (ffmpeg rc={proc.returncode}): {err_msg}")
-    arr = np.frombuffer(proc.stdout, dtype=np.int16).astype(np.float32) / 32768.0
-    return np.ascontiguousarray(arr, dtype=np.float32), 16000
+    return _pcm_bytes_to_float_samples(proc.stdout, 2, 1, 16000)
 
 
 def parse_multipart(content_type: str, body: bytes) -> Tuple[Optional[bytes], Dict[str, str]]:
@@ -166,8 +217,8 @@ class ASRServerState:
         self.model_id = model_id
         self.lock = threading.Lock()
 
-    def transcribe(self, audio: np.ndarray, sample_rate: int) -> Tuple[str, float]:
-        if audio.size == 0:
+    def transcribe(self, audio: AudioSamples, sample_rate: int) -> Tuple[str, float]:
+        if len(audio) == 0:
             return "", 0.0
         t0 = time.perf_counter()
         with self.lock:
@@ -251,7 +302,7 @@ def make_handler(state: ASRServerState):
                     return
 
                 audio, rate = decode_audio_to_16k_float32(file_bytes)
-                audio_sec = audio.size / float(rate) if rate else 0.0
+                audio_sec = len(audio) / float(rate) if rate else 0.0
                 text, ms = state.transcribe(audio, rate)
                 print(
                     f"[asr] {audio_sec:.2f}s audio -> {ms:.0f}ms ({len(text)} chars): {text[:80]!r}",

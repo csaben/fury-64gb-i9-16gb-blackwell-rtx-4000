@@ -56,7 +56,8 @@ warn() { printf '    \033[1;33m[WARN]\033[0m %s\n' "$*"; }
 # ---------------------------------------------------------------------------
 log "Checking system packages (python3-venv, bzip2, curl, pulseaudio-utils)"
 NEED_APT=()
-if ! python3 -m venv --help >/dev/null 2>&1; then
+# NOTE: On Ubuntu, `python3 -m venv --help` exits 0 even when python3-venv (ensurepip) is missing!
+if ! python3 -c "import venv, ensurepip" >/dev/null 2>&1; then
     NEED_APT+=(python3-venv)
 fi
 if ! command -v bzip2 >/dev/null 2>&1; then
@@ -126,11 +127,13 @@ ok "Installed OpenCode TUI plugin & config (${OPENCODE_VOICE_CFG})."
 # 4. Create tiny CPU-only sherpa-onnx venv (~25 MB, zero PyTorch/CUDA bloat)
 # ---------------------------------------------------------------------------
 log "Setting up lightweight CPU sherpa-onnx venv at ${ASR_VENV}"
-if [[ ! -x "${ASR_VENV}/bin/python" ]]; then
+# Recreate venv if an earlier run left a partial venv without pip
+if [[ ! -x "${ASR_VENV}/bin/python" || ! -x "${ASR_VENV}/bin/pip" ]]; then
+    rm -rf "${ASR_VENV}"
     python3 -m venv "${ASR_VENV}"
 fi
-"${ASR_VENV}/bin/pip" install --quiet --upgrade pip
-"${ASR_VENV}/bin/pip" install --quiet --upgrade sherpa-onnx numpy
+"${ASR_VENV}/bin/python" -m pip install --upgrade pip
+"${ASR_VENV}/bin/python" -m pip install --upgrade sherpa-onnx numpy
 "${ASR_VENV}/bin/python" -c "import sherpa_onnx, numpy; assert hasattr(sherpa_onnx.OfflineRecognizer, 'from_qwen3_asr'), 'sherpa-onnx build missing from_qwen3_asr'"
 ok "sherpa-onnx ($( "${ASR_VENV}/bin/python" -c 'import sherpa_onnx; print(getattr(sherpa_onnx, "__version__", "ok"))' )) ready with Qwen3-ASR support."
 
