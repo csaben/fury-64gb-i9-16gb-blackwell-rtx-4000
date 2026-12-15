@@ -93,30 +93,43 @@ fury-llm asr start 0.6b      # Start Qwen3-ASR 0.6B INT8 (~1.5 GB RAM, fastest)
 fury-llm asr start 1.7b      # Start Qwen3-ASR 1.7B INT8 (~3.5 GB RAM, highest accuracy)
 fury-llm asr status          # Check ASR PID & health
 fury-llm asr test            # Test live transcription against /v1/audio/transcriptions
+fury-llm asr mic-test        # Record 3s from your WSLg mic and transcribe it via Qwen3-ASR
 fury-llm asr stop            # Stop ASR server
 ```
 
 ---
 
-## Local Voice Dictation (Qwen3-ASR + `sucklesswhispr`)
+## Local Voice Dictation inside OpenCode (100% WSL2 — zero Windows `.exe` needed)
 
-Run **Qwen3-ASR** 100% on CPU RAM (**0 MB VRAM**, ~1.5–4 GB RAM out of your 48 GB WSL2 cap) right next to `Qwen3.5-35B-A3B` — zero VRAM contention.
+Dictate directly into OpenCode's typing bar using **Qwen3-ASR** on CPU (**0 MB VRAM**, ~1.5–3.5 GB RAM out of your 48 GB WSL2 cap) + WSLg PulseAudio mic capture + our native **OpenCode TUI plugin** (`~/.config/opencode/plugins/fury-voice/`) — no fork to compile and no unsigned Windows apps required.
 
-### 1. Start the local Qwen3-ASR server (one line in WSL)
+### 1. One-line setup in WSL
 ```bash
 cd ~/fury-llm-setup && git pull && bash wsl/setup-asr.sh
 ```
 *(Pass `--1.7b` instead of default `0.6b` for higher accuracy: `bash wsl/setup-asr.sh --1.7b`.)*
 
-This installs a tiny CPU-only `sherpa-onnx` venv (~25 MB, no PyTorch/CUDA), downloads Qwen3-ASR INT8, starts **`http://127.0.0.1:8001/v1/audio/transcriptions`**, verifies it on real speech, and pre-writes `%APPDATA%\sucklesswhispr\settings.json`.
+What this does automatically:
+- Installs `pulseaudio-utils` (`parec`/`pactl`) for WSLg microphone passthrough (`/mnt/wslg/PulseServer`)
+- Installs a tiny CPU-only `sherpa-onnx` venv (~25 MB, no PyTorch/CUDA) and downloads Qwen3-ASR INT8
+- Starts the local OpenAI-compatible server on **`http://127.0.0.1:8001/v1/audio/transcriptions`** and verifies it on real speech
+- Installs the **`fury-voice` OpenCode TUI plugin** into `~/.config/opencode/plugins/fury-voice/` and writes `~/.config/opencode/fury-voice.json` pre-wired to `http://127.0.0.1:8001/v1`
 
-### 2. Grab `sucklesswhispr` on Windows (per-user installer, no admin required)
-- Download **`sucklesswhispr Setup 0.1.0.exe`** from **[GitHub Releases (`sucklesswhispr-v0.1.0`)](https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/releases/tag/sucklesswhispr-v0.1.0)** and run it on Windows.
-- Open **Settings → Speech-to-Text → Self-Hosted** (already pre-filled if WSL interop succeeded):
-  - **Base URL:** `http://127.0.0.1:8001/v1`
-  - **Model:** `qwen3-asr-0.6b` *(or `qwen3-asr-1.7b`)*
-  - **API Key:** *(leave blank)*
-- *(Optional)* For LLM text cleanup, point **Language Models → Self-Hosted** at `http://127.0.0.1:8080/v1` (model `local-coder`).
+### 2. Dictate live right inside OpenCode
+1. Open OpenCode in any WSL project:
+   ```bash
+   fury-llm opencode
+   ```
+2. Start dictating any of 3 ways:
+   - **Click `[ 🎙 Mic alt+m ]`** in OpenCode's prompt footer bar
+   - Press **`Alt+M`**
+   - Type **`/mic`**
+3. Speak naturally — words stream **live into OpenCode's typing bar** as you talk (chunked at natural pauses via energy VAD, just like `sucklesswhispr`).
+4. Click **`[ ● Rec ]`** or press **`Alt+M`** again to commit the final words, then review/edit and press **Enter** to send.
+
+*(Verify your WSLg mic anytime with `fury-llm asr mic-test`. Customize hotkey, VAD pause threshold, URL, or model anytime in `~/.config/opencode/fury-voice.json` — reloaded automatically on each mic press.)*
+
+*(Optional Windows-wide dictation if IT allows per-user `.exe`s: `sucklesswhispr Setup 0.1.0.exe` is also available in [GitHub Releases (`sucklesswhispr-v0.1.0`)](https://github.com/csaben/fury-64gb-i9-16gb-blackwell-rtx-4000/releases/tag/sucklesswhispr-v0.1.0) and points at the same `http://127.0.0.1:8001/v1` endpoint.)*
 
 ### Automatic OOM Safety Net
 Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined, `fury-llm` defaults to `--fit off -ngl 99 --n-cpu-moe <N>`. If Windows desktop apps (browsers, Electron apps) consume extra VRAM and trigger an OOM on startup, `fury-llm start` automatically retries with `--fit on --fit-target 1024`. You can also force auto-fit anytime via `fury-llm start qwen35 --auto-fit`.
@@ -135,8 +148,10 @@ Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined
 | `configs/opencode.json` | OpenCode provider wired to `http://127.0.0.1:8080/v1` with `tool_call: true`, `output: 16384` |
 | `configs/roo-code-settings.json` | Importable Roo Code profiles (`fury-local-coder` 64k / `fury-local-coder-32k`) with `maxTokens: 16384` |
 | `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`, `asr`) |
-| `wsl/setup-asr.sh` | One-line WSL2 setup for local CPU Qwen3-ASR (`sherpa-onnx`, 0 MB VRAM) + `sucklesswhispr` settings pre-wire |
+| `wsl/setup-asr.sh` | One-line 100%-WSL2 setup for local CPU Qwen3-ASR (`sherpa-onnx`, 0 MB VRAM), WSLg mic (`parec`), and OpenCode voice plugin |
 | `wsl/asr-server.py` | Minimal persistent OpenAI `/v1/audio/transcriptions` server for Qwen3-ASR on CPU |
+| `opencode-plugin/fury-voice/` | Native OpenCode v2 TUI plugin adding a clickable `[ 🎙 Mic ]` button, `Alt+M` hotkey, `/mic` command, and live streaming into the typing bar |
+| `configs/fury-voice.json` | Default voice plugin settings (`baseUrl`, `model`, `hotkey`, VAD timing, WSLg PulseAudio source) |
 | `wsl/verify.py` | Zero-dependency Python end-to-end verification suite (CUDA log scan, `/health`, non-truncated traceback fix, real OpenAI `tool_calls` round-trip, tok/s) |
 
 ---

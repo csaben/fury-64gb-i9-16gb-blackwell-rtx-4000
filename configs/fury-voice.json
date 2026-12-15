@@ -1,0 +1,11 @@
+{
+  "baseUrl": "http://127.0.0.1:8001/v1",
+  "model": "qwen3-asr-0.6b",
+  "hotkey": "alt+m",
+  "pauseMs": 650,
+  "partialMs": 700,
+  "maxChunkMs": 15000,
+  "energyThreshold": 0.008,
+  "pulseServer": "/mnt/wslg/PulseServer",
+  "source": ""
+}

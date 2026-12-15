@@ -5,6 +5,8 @@
 *.py text eol=lf
 *.env text eol=lf
 *.json text eol=lf
+*.ts text eol=lf
+*.tsx text eol=lf
 wsl/fury-llm text eol=lf
 
 # Windows scripts use CRLF

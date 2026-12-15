@@ -1,9 +1,15 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# One-shot WSL2 setup for local CPU Qwen3-ASR (0 MB VRAM, ~1.5-4 GB RAM)
-# exposing OpenAI-compatible POST http://127.0.0.1:8001/v1/audio/transcriptions
-# for sucklesswhispr / OpenWhispr alongside llama-server on the HP ZBook Fury.
+# One-shot 100%-WSL2 setup for local CPU Qwen3-ASR (0 MB VRAM, ~1.5-4 GB RAM)
+# PLUS native live voice dictation right inside OpenCode's terminal UI!
+#
+# Zero Windows .exe installers or IT exceptions required:
+#   - Captures Windows laptop mic directly inside WSL2 via WSLg PulseAudio (parec)
+#   - Runs Qwen3-ASR INT8 on CPU (http://127.0.0.1:8001/v1/audio/transcriptions)
+#   - Installs OpenCode TUI plugin (~/.config/opencode/plugins/fury-voice/)
+#     which adds a clickable [ 🎙 Mic ] button + Alt+M hotkey + /mic command
+#     and streams words live right into OpenCode's typing bar!
 #
 # Usage:
 #   bash wsl/setup-asr.sh          # default: Qwen3-ASR-0.6B INT8 (~700 MB, fastest live partials)
@@ -15,6 +21,9 @@ REPO_DIR="$(cd "${SCRIPT_DIR}/.." && pwd)"
 INSTALL_DIR="${HOME}/.local/share/fury-llm"
 BIN_DIR="${HOME}/.local/bin"
 ASR_VENV="${INSTALL_DIR}/asr-venv"
+OPENCODE_CFG_DIR="${HOME}/.config/opencode"
+OPENCODE_PLUGIN_DIR="${OPENCODE_CFG_DIR}/plugins/fury-voice"
+OPENCODE_VOICE_CFG="${OPENCODE_CFG_DIR}/fury-voice.json"
 
 ASR_VARIANT="0.6b"
 while [[ $# -gt 0 ]]; do
@@ -43,9 +52,9 @@ ok()   { printf '    \033[1;32m[OK]\033[0m %s\n' "$*"; }
 warn() { printf '    \033[1;33m[WARN]\033[0m %s\n' "$*"; }
 
 # ---------------------------------------------------------------------------
-# 1. Ensure minimal packages (python3-venv, bzip2)
+# 1. Ensure minimal packages (python3-venv, bzip2, pulseaudio-utils for WSLg mic)
 # ---------------------------------------------------------------------------
-log "Checking system packages for Qwen3-ASR (python3-venv, bzip2, curl)"
+log "Checking system packages (python3-venv, bzip2, curl, pulseaudio-utils)"
 NEED_APT=()
 if ! python3 -m venv --help >/dev/null 2>&1; then
     NEED_APT+=(python3-venv)
@@ -56,11 +65,25 @@ fi
 if ! command -v curl >/dev/null 2>&1; then
     NEED_APT+=(curl)
 fi
+if ! command -v parec >/dev/null 2>&1 || ! command -v pactl >/dev/null 2>&1; then
+    NEED_APT+=(pulseaudio-utils)
+fi
 if [[ ${#NEED_APT[@]} -gt 0 ]]; then
     sudo apt-get update -y
     sudo apt-get install -y "${NEED_APT[@]}"
 fi
-ok "System prerequisites ready."
+ok "System prerequisites & PulseAudio mic tools (parec/pactl) ready."
+
+# Ensure PULSE_SERVER points to WSLg PulseAudio socket when present
+if [[ -S /mnt/wslg/PulseServer ]] && ! grep -q 'PULSE_SERVER=/mnt/wslg/PulseServer' "${HOME}/.bashrc" 2>/dev/null; then
+    cat << 'EOF' >> "${HOME}/.bashrc"
+
+# WSLg microphone passthrough for fury-voice
+export PULSE_SERVER="${PULSE_SERVER:-/mnt/wslg/PulseServer}"
+EOF
+    ok "Added PULSE_SERVER=/mnt/wslg/PulseServer to ~/.bashrc"
+fi
+export PULSE_SERVER="${PULSE_SERVER:-/mnt/wslg/PulseServer}"
 
 # ---------------------------------------------------------------------------
 # 2. Install updated fury-llm CLI, models.env, and asr-server.py
@@ -76,7 +99,31 @@ export PATH="${BIN_DIR}:${PATH}"
 ok "Updated fury-llm & asr-server.py."
 
 # ---------------------------------------------------------------------------
-# 3. Create tiny CPU-only sherpa-onnx venv (~25 MB, zero PyTorch/CUDA bloat)
+# 3. Install OpenCode TUI voice plugin (~/.config/opencode/plugins/fury-voice)
+# ---------------------------------------------------------------------------
+log "Installing OpenCode TUI voice dictation plugin -> ${OPENCODE_PLUGIN_DIR}"
+mkdir -p "${OPENCODE_PLUGIN_DIR}"
+cp "${REPO_DIR}/opencode-plugin/fury-voice/package.json" "${OPENCODE_PLUGIN_DIR}/package.json"
+cp "${REPO_DIR}/opencode-plugin/fury-voice/tui.tsx" "${OPENCODE_PLUGIN_DIR}/tui.tsx"
+
+if [[ ! -f "${OPENCODE_VOICE_CFG}" ]]; then
+    cp "${REPO_DIR}/configs/fury-voice.json" "${OPENCODE_VOICE_CFG}"
+fi
+python3 - "${OPENCODE_VOICE_CFG}" "qwen3-asr-${ASR_VARIANT}" << 'PY'
+import json, sys
+path, model_id = sys.argv[1], sys.argv[2]
+with open(path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+data["model"] = model_id
+data.setdefault("baseUrl", "http://127.0.0.1:8001/v1")
+with open(path, "w", encoding="utf-8") as f:
+    json.dump(data, f, indent=2)
+    f.write("\n")
+PY
+ok "Installed OpenCode TUI plugin & config (${OPENCODE_VOICE_CFG})."
+
+# ---------------------------------------------------------------------------
+# 4. Create tiny CPU-only sherpa-onnx venv (~25 MB, zero PyTorch/CUDA bloat)
 # ---------------------------------------------------------------------------
 log "Setting up lightweight CPU sherpa-onnx venv at ${ASR_VENV}"
 if [[ ! -x "${ASR_VENV}/bin/python" ]]; then
@@ -88,51 +135,23 @@ fi
 ok "sherpa-onnx ($( "${ASR_VENV}/bin/python" -c 'import sherpa_onnx; print(getattr(sherpa_onnx, "__version__", "ok"))' )) ready with Qwen3-ASR support."
 
 # ---------------------------------------------------------------------------
-# 4. Pre-configure Windows sucklesswhispr settings.json via WSL interop (non-fatal)
+# 5. Check WSLg PulseAudio microphone visibility
 # ---------------------------------------------------------------------------
-log "Pre-configuring Windows sucklesswhispr settings (if accessible via WSL interop)"
-WIN_APPDATA_RAW=""
-if command -v cmd.exe >/dev/null 2>&1; then
-    WIN_APPDATA_RAW=$(cmd.exe /c "echo %APPDATA%" 2>/dev/null | tr -d '\r' | tail -n1 || true)
-fi
-WIN_APPDATA_WSL=""
-if [[ -n "${WIN_APPDATA_RAW}" && "${WIN_APPDATA_RAW}" != "%APPDATA%" ]] && command -v wslpath >/dev/null 2>&1; then
-    WIN_APPDATA_WSL=$(wslpath -u "${WIN_APPDATA_RAW}" 2>/dev/null || true)
-fi
-
-if [[ -n "${WIN_APPDATA_WSL}" && -d "${WIN_APPDATA_WSL}" ]]; then
-    SW_DIR="${WIN_APPDATA_WSL}/sucklesswhispr"
-    SW_SETTINGS="${SW_DIR}/settings.json"
-    mkdir -p "${SW_DIR}" 2>/dev/null || true
-    if python3 - "${SW_SETTINGS}" "qwen3-asr-${ASR_VARIANT}" << 'PY' 2>/dev/null
-import json, os, sys
-path, model_id = sys.argv[1], sys.argv[2]
-data = {}
-if os.path.isfile(path):
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f)
-    except Exception:
-        data = {}
-data["transcriptionMode"] = "self-hosted"
-data["remoteTranscriptionUrl"] = "http://127.0.0.1:8001/v1"
-data["remoteTranscriptionModel"] = model_id
-data.setdefault("remoteTranscriptionApiKey", "")
-with open(path, "w", encoding="utf-8") as f:
-    json.dump(data, f, indent=2)
-    f.write("\n")
-PY
-    then
-        ok "Configured ${WIN_APPDATA_RAW}\\sucklesswhispr\\settings.json -> http://127.0.0.1:8001/v1 (model: qwen3-asr-${ASR_VARIANT})"
+log "Checking WSLg microphone passthrough"
+if [[ -S /mnt/wslg/PulseServer ]] && pactl list short sources >/dev/null 2>&1; then
+    SOURCES=$(pactl list short sources 2>/dev/null || true)
+    echo "${SOURCES}" | sed 's/^/    /'
+    if echo "${SOURCES}" | grep -qv '\.monitor'; then
+        ok "WSLg microphone source detected!"
     else
-        warn "Could not write ${SW_SETTINGS} (permissions/IT policy). Enter http://127.0.0.1:8001/v1 manually in sucklesswhispr Settings."
+        warn "Only .monitor sources found. Check Windows Settings -> Privacy -> Microphone."
     fi
 else
-    warn "Could not resolve Windows %APPDATA% via WSL interop. Enter http://127.0.0.1:8001/v1 manually in sucklesswhispr Settings."
+    warn "Could not reach /mnt/wslg/PulseServer right now. If mic capture fails, run 'wsl --shutdown' once on Windows."
 fi
 
 # ---------------------------------------------------------------------------
-# 5. Start Qwen3-ASR server & run live transcription test
+# 6. Start Qwen3-ASR server & run live transcription test
 # ---------------------------------------------------------------------------
 log "Starting Qwen3-ASR (${ASR_VARIANT}, CPU-only, 0 MB VRAM) & running test"
 fury-llm asr start "${ASR_VARIANT}"
@@ -140,17 +159,24 @@ fury-llm asr test
 
 echo ""
 echo "=================================================================="
-ok "Local Qwen3-ASR is live at http://127.0.0.1:8001/v1"
+ok "Local Qwen3-ASR + OpenCode Voice Plugin are ready!"
 echo "=================================================================="
 echo ""
-echo "In sucklesswhispr (Settings -> Speech-to-Text -> Self-Hosted):"
-echo "  Base URL:  http://127.0.0.1:8001/v1"
-echo "  Model:     qwen3-asr-${ASR_VARIANT}"
-echo "  API Key:   (leave blank)"
+echo "How to dictate right inside OpenCode (100% WSL, no Windows .exe needed):"
+echo "  1. Open OpenCode in any project:   fury-llm opencode"
+echo "  2. Start dictating any of 3 ways:"
+echo "       - Click  [ Mic alt+m ]  in OpenCode's prompt footer bar"
+echo "       - Press  Alt+M"
+echo "       - Type   /mic"
+echo "  3. Speak naturally — words stream live into OpenCode's typing bar."
+echo "  4. Click [ Rec ] or press Alt+M again to finish, then hit Enter to send."
 echo ""
-echo "Daily ASR commands:"
-echo "  fury-llm asr status          # Check PID & health"
-echo "  fury-llm asr start 1.7b      # Switch to 1.7B INT8 (~3.5 GB RAM, 0 MB VRAM)"
+echo "Config file (auto-reloaded on every mic press, no restart needed):"
+echo "  ${OPENCODE_VOICE_CFG}"
+echo ""
+echo "Useful commands:"
+echo "  fury-llm asr mic-test        # Record 3s from WSLg mic & transcribe via Qwen3-ASR"
+echo "  fury-llm asr start 1.7b      # Switch to Qwen3-ASR 1.7B INT8 (~3.5 GB RAM, 0 VRAM)"
 echo "  fury-llm asr start 0.6b      # Switch back to 0.6B INT8 (~1.5 GB RAM, fastest)"
-echo "  fury-llm asr stop            # Stop ASR server"
+echo "  fury-llm asr status | stop"
 echo ""
