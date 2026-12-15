@@ -284,7 +284,7 @@ wait_for_health() {
 
         local health
         health=$(curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null || true)
-        if echo "${health}" | grep -q '"status":"ok"'; then
+        if echo "${health}" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
             echo ""
             echo "[OK] llama-server is ready at http://${FURY_HOST}:${FURY_PORT}/v1 (alias: ${FURY_ALIAS})"
             return 0
@@ -346,7 +346,7 @@ cmd_start() {
 
     # Guard against an unmanaged/old llama-server (in WSL or Windows via localhostForwarding)
     # already squatting on FURY_PORT, which would otherwise fool /health checks!
-    if curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; then
+    if curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
         local existing_models
         existing_models=$(curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/v1/models" 2>/dev/null || true)
         echo "[ERR] Another server is ALREADY listening on http://${FURY_HOST}:${FURY_PORT}!" >&2
@@ -545,7 +545,7 @@ cmd_opencode() {
     if [[ -S /mnt/wslg/PulseServer && -z "${PULSE_SERVER:-}" ]]; then
         export PULSE_SERVER="/mnt/wslg/PulseServer"
     fi
-    if ! curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; then
+    if ! curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
         echo "llama-server is not running yet; starting default profile 'qwen35'..."
         cmd_start qwen35
     fi
@@ -746,7 +746,7 @@ PY
             rm -f "${ASR_PID_FILE}" "${ASR_PROFILE_FILE}"
             return 1
         fi
-        if curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null | grep -q '"status":"ok"'; then
+        if curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
             echo "[OK] Qwen3-ASR ready at http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions (model: ${ASR_MODEL_ID})"
             return 0
         fi
