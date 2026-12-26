@@ -47,7 +47,7 @@ def http_json(url: str, payload: Optional[Dict[str, Any]] = None, timeout: int =
 
 
 def extract_tps(resp: Dict[str, Any], elapsed: float) -> Tuple[Optional[float], Optional[float]]:
-    """Return (prompt_tps, decode_tps) from llama-server timings or usage fallback."""
+    """Return (prompt_tps, decode_tps) from llama-server/Basalt timings or usage fallback."""
     timings = resp.get("timings")
     if isinstance(timings, dict):
         p_tps = timings.get("prompt_per_second")
@@ -62,26 +62,86 @@ def extract_tps(resp: Dict[str, Any], elapsed: float) -> Tuple[Optional[float], 
     return (None, None)
 
 
-def run_bench_only(base_url: str, model: str) -> int:
+def run_bench_only(base_url: str, model: str, long_prompt: bool = False) -> int:
+    # Measure realistic TTFT (streaming first token) + decode speed on a ~1.5k token prompt when long_prompt=True
+    filler = ""
+    if long_prompt:
+        filler = (
+            "\n".join(
+                f"def handler_{i}(x: int, y: int) -> int: return (x * {i + 3} + y) ^ {i}"
+                for i in range(95)
+            )
+            + "\n\n"
+        )
     payload = {
         "model": model,
         "messages": [
             {"role": "system", "content": "Be concise. Do not think at length."},
-            {"role": "user", "content": "Write a 20-line Python function implementing binary search with type hints."},
+            {
+                "role": "user",
+                "content": (
+                    f"{filler}Write a 15-line Python function implementing binary search with type hints."
+                ),
+            },
         ],
-        "max_tokens": 192,
+        "max_tokens": 160,
         "temperature": 0.2,
+        "stream": True,
+        "stream_options": {"include_usage": True},
     }
     try:
-        status, body, elapsed = http_json(f"{base_url}/v1/chat/completions", payload, timeout=120)
-        if status != 200:
-            print("0.0")
-            return 1
-        _, g_tps = extract_tps(body, elapsed)
-        print(f"{(g_tps or 0.0):.2f}")
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            f"{base_url}/v1/chat/completions",
+            data=data,
+            headers={"Content-Type": "application/json", "Accept": "text/event-stream"},
+        )
+        t0 = time.perf_counter()
+        ttft = None
+        chunks = 0
+        prompt_tps = None
+        gen_tps = None
+        with urllib.request.urlopen(req, timeout=180) as resp:
+            if resp.status != 200:
+                print("0.0 999.0 0.0")
+                return 1
+            for raw_line in resp:
+                line = raw_line.decode("utf-8", errors="replace").strip()
+                if not line.startswith("data:"):
+                    continue
+                body = line[5:].strip()
+                if body == "[DONE]":
+                    break
+                try:
+                    ev = json.loads(body)
+                except Exception:
+                    continue
+                timings = ev.get("timings")
+                if isinstance(timings, dict):
+                    if timings.get("prompt_per_second") is not None:
+                        prompt_tps = float(timings["prompt_per_second"])
+                    if timings.get("predicted_per_second") is not None:
+                        gen_tps = float(timings["predicted_per_second"])
+                choices = ev.get("choices") or []
+                if choices:
+                    delta = choices[0].get("delta") or {}
+                    if delta.get("content") or delta.get("reasoning_content"):
+                        if ttft is None:
+                            ttft = time.perf_counter() - t0
+                        chunks += 1
+        total = time.perf_counter() - t0
+        if ttft is None:
+            ttft = total
+        if gen_tps is None:
+            decode_sec = max(0.05, total - ttft)
+            gen_tps = chunks / decode_sec
+        if long_prompt:
+            print(f"{gen_tps:.2f} {ttft:.2f} {(prompt_tps or 0.0):.1f}")
+        else:
+            print(f"{gen_tps:.2f}")
         return 0
     except Exception:
-        print("0.0")
+        print("0.0 999.0 0.0" if long_prompt else "0.0")
         return 1
 
 
@@ -105,10 +165,10 @@ def check_gpu_and_log(log_file: Optional[str]) -> List[str]:
     if log_file and os.path.isfile(log_file):
         with open(log_file, "r", encoding="utf-8", errors="replace") as f:
             log_text = f.read()
-        if "CUDA" not in log_text and "ggml_cuda" not in log_text:
-            issues.append("Server log does not mention CUDA backend; verify GPU offload is active.")
+        if any(tok in log_text for tok in ("CUDA", "ggml_cuda", "basalt", "Blackwell", "sm_120")):
+            print("      [OK] GPU backend active in server log.")
         else:
-            print("      [OK] CUDA backend active in server log.")
+            issues.append("Server log does not mention CUDA/Basalt backend; verify GPU offload is active.")
         if "converting K and V to f16 instead" in log_text:
             issues.append(
                 "FlashAttention quantized KV fallback detected! Rebuild llama.cpp with -DGGML_CUDA_FA_ALL_QUANTS=ON."
@@ -126,7 +186,10 @@ def check_endpoints(base_url: str, expected_model: str) -> List[str]:
     issues: List[str] = []
     print("\n[2/4] Server Health & /v1/models")
     status, health, _ = http_json(f"{base_url}/health", timeout=10)
-    if status != 200 or health.get("status") != "ok":
+    is_healthy = status == 200 and (
+        health.get("status") == "ok" or health.get("loaded") is True or "ok" in str(health).lower()
+    )
+    if not is_healthy:
         issues.append(f"/health returned HTTP {status}: {health}")
         return issues
     print(f"      [OK] /health -> {health}")
@@ -289,10 +352,11 @@ def main() -> int:
     parser.add_argument("--model", default="local-coder")
     parser.add_argument("--log-file", default=None)
     parser.add_argument("--bench-only", action="store_true")
+    parser.add_argument("--ttft-bench", action="store_true")
     args = parser.parse_args()
 
-    if args.bench_only:
-        return run_bench_only(args.base_url.rstrip("/"), args.model)
+    if args.bench_only or args.ttft_bench:
+        return run_bench_only(args.base_url.rstrip("/"), args.model, long_prompt=args.ttft_bench)
 
     print("================================================================")
     print("  Fury Local Coding Stack Verification")

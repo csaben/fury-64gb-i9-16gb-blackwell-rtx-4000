@@ -76,6 +76,9 @@ CUDA_ARCH=$(echo "${COMPUTE_CAP_RAW}" | tr -d '.')
 if [[ -z "${CUDA_ARCH}" || ! "${CUDA_ARCH}" =~ ^[0-9]+$ ]]; then
     warn "Could not parse CUDA compute capability ('${COMPUTE_CAP_RAW}'); falling back to CMake 'native'."
     CUDA_ARCH="native"
+elif [[ "${CUDA_ARCH}" == "120" ]]; then
+    # Use sm_120a on Blackwell so native block-scaled FP4/MXFP4 Tensor Core kernels compile in
+    CUDA_ARCH="120a"
 fi
 
 ok "GPU: ${GPU_NAME} | VRAM: ${GPU_VRAM_MB} MiB | Compute Capability: ${COMPUTE_CAP_RAW:-unknown} (CMake arch=${CUDA_ARCH})"

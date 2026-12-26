@@ -68,30 +68,38 @@ What that single WSL command does automatically:
 
 ## Daily Commands (inside WSL2)
 
-All profiles expose the same OpenAI model alias (`local-coder` on `http://127.0.0.1:8080/v1`), so switching backend models works immediately in both Roo Code and OpenCode without touching UI settings:
+All profiles expose the same OpenAI model alias (`local-coder` on `http://127.0.0.1:8080/v1`), so switching backend models or engines works immediately in both Roo Code and OpenCode without touching UI settings:
 
 ```bash
-# Switch models / modes
+# --- Fastest TTFT & decode on Blackwell sm_120 (Basalt native NVFP4/MXFP8 + DSpark drafter) ---
+bash ~/fury-llm-setup/wsl/setup-basalt.sh --start   # Installs Basalt v0.11.0 & starts Inkling 2 Mini
+fury-llm start basalt-inkling2                      # Inkling 2 Mini (~2,400 tok/s prompt read, 59-118 tok/s decode)
+fury-llm start basalt-qwen4                         # Qwen4-35B-A3B NVFP4 on Basalt
+
+# --- llama.cpp GGUF profiles (works on Blackwell + non-Blackwell GPUs) ---
+fury-llm start inkling2-iq3  # Inkling 2 Mini UD-IQ3_XXS (~11.7 GB -> 100% in 16 GB VRAM, 0 CPU spill!)
+fury-llm start inkling2      # Inkling 2 Mini UD-Q3_K_XL (~13.6 GB, near-full 16 GB VRAM residency)
 fury-llm start qwen35        # Qwen3.5-35B-A3B (64k ctx, thinking enabled, reasoning_budget=2048)
 fury-llm start qwen35-fast   # Qwen3.5-35B-A3B (64k ctx, thinking OFF — instant replies, reuses same GGUF)
 fury-llm start qwen3-coder   # Qwen3-Coder-30B-A3B (32k ctx, dedicated non-thinking coding MoE)
 
-# Auto-tune & verify on the Fury hardware
-fury-llm tune qwen35         # Benchmarks --n-cpu-moe ladder on your live VRAM and saves the fastest stable split
+# Auto-tune TTFT + decode & verify on the Fury hardware
+fury-llm tune qwen35         # Sweeps --n-cpu-moe down to 0 measuring 1.5k-token TTFT + decode tok/s
+fury-llm tune inkling2       # Same for Inkling 2 Mini on llama.cpp
 fury-llm tune qwen3-coder    # Same for Qwen3-Coder
-fury-llm verify              # Proves CUDA active, zero FA fallback, non-truncated traceback fix, and OpenAI tool_calls
+fury-llm verify              # Proves GPU active, zero FA fallback, non-truncated traceback fix, and OpenAI tool_calls
 
 # Operations
 fury-llm status              # PID, active profile, VRAM usage, /health
-fury-llm logs -f             # Live llama-server logs (useful during first GGUF download)
+fury-llm logs -f             # Live server logs
 fury-llm stop                # Stop background server
-fury-llm opencode            # Start server if needed, then launch OpenCode TUI
+fury-llm opencode            # Start server if needed, then launch offline OpenCode TUI
 fury-llm models              # Print profile details & overrides path
 
-# Local Qwen3-ASR dictation server (100% CPU, 0 MB VRAM)
-fury-llm asr start 0.6b      # Start Qwen3-ASR 0.6B INT8 (~1.5 GB RAM, fastest)
-fury-llm asr start 1.7b      # Start Qwen3-ASR 1.7B INT8 (~3.5 GB RAM, highest accuracy)
-fury-llm asr status          # Check ASR PID & health
+# Local Qwen3-ASR dictation server (100% CPU, 0 MB VRAM, ~1-2s cold load via pure-C mmap!)
+fury-llm asr start 0.6b      # Start pure-C Qwen3-ASR 0.6B (~1-2s load, ~2.7 GB RAM, fastest)
+fury-llm asr start 1.7b      # Start pure-C Qwen3-ASR 1.7B (~6.8 GB RAM, highest accuracy)
+fury-llm asr status          # Check ASR PID, backend, & load time
 fury-llm asr test            # Test live transcription against /v1/audio/transcriptions
 fury-llm asr mic-test        # Record 3s from your WSLg mic and transcribe it via Qwen3-ASR
 fury-llm asr stop            # Stop ASR server
@@ -99,20 +107,37 @@ fury-llm asr stop            # Stop ASR server
 
 ---
 
+## Fast TTFT & Inkling 2 Mini on 16 GB Blackwell (`Basalt` vs `llama.cpp`)
+
+Why `qwen35` on `llama.cpp` can feel sluggish on TTFT: with `--n-cpu-moe 18..22`, half the MoE layers run prompt prefill on CPU/DDR5 instead of Blackwell Tensor Cores, plus first-turn CUDA context warmup adds cold-start lag. Two ways to eliminate that:
+
+1. **Best on Fury (`sm_120` + Ubuntu 24.04 + CUDA 13): Basalt + Inkling 2 Mini**
+   ```bash
+   cd ~/fury-llm-setup && git pull && bash wsl/setup-basalt.sh --start
+   ```
+   - Uses [`jesdga95/basalt`](https://github.com/jesdga95/basalt) native Blackwell `sm_120` NVFP4/MXFP8 kernels, built-in **DSpark speculative drafter**, `--kv nvfp4` (10 KiB/pos), OpenCode session prefix caching (`x-opencode-session-id` + `--prompt-cache-root 2048`), and WSL2-safe pinned RAM (`--checkpoint-pool-mib 512`).
+   - On 16 GB Blackwell cards, Basalt hits **~2,400 tok/s prompt read** and **59–118 tok/s decode** on `Inkling-2-Mini-NVFP4-MX8.basalt`.
+   - *Note:* Requires Ubuntu 24.04 (`glibc >= 2.38`), CUDA 13 (`libcublas.so.13`), driver R580+, and Blackwell (`sm_120`/`121`). On older GPUs or Ubuntu < 24.04, `setup-basalt.sh` exits cleanly and points you to the `llama.cpp` profiles below.
+2. **Optimized `llama.cpp` path (works on any GPU / Ubuntu version):**
+   - **Zero-CPU-spill Inkling 2 Mini:** `fury-llm start inkling2-iq3` (`UD-IQ3_XXS`, ~11.7 GB) or `inkling2` (`UD-Q3_K_XL`, ~13.6 GB) fits completely inside 16 GB VRAM so 100% of prompt prefill runs on GPU!
+   - **Tuned `llama.cpp` flags:** Compiled with `sm_120a` on Blackwell, `-b 4096 -ub 2048`, `--cache-reuse 256` (KV prefix reuse across OpenCode turns), automatic 1-token CUDA warmup after start, and `fury-llm tune` now sweeps `--n-cpu-moe` down to `0` optimizing directly for 1.5k-token TTFT + decode.
+
+---
+
 ## Local Voice Dictation inside OpenCode (100% WSL2 — zero Windows `.exe` needed)
 
-Dictate directly into OpenCode's typing bar using **Qwen3-ASR** on CPU (**0 MB VRAM**, ~1.5–3.5 GB RAM out of your 48 GB WSL2 cap) + WSLg PulseAudio mic capture + our native **OpenCode TUI plugin** (`~/.config/opencode/plugins/fury-voice/`) — no fork to compile and no unsigned Windows apps required.
+Dictate directly into OpenCode's typing bar using **pure-C Qwen3-ASR** (`antirez/qwen-asr` compiled as `libqwen_asr.so` + OpenBLAS — **~1–2s cold load via mmap** instead of 20–40s ONNX Runtime graph compilation, **0 MB VRAM**) + WSLg PulseAudio mic capture + our native **OpenCode TUI plugin** (`~/.config/opencode/plugins/fury-voice/`).
 
 ### 1. One-line setup in WSL
 ```bash
 cd ~/fury-llm-setup && git pull && bash wsl/setup-asr.sh
 ```
-*(Pass `--1.7b` instead of default `0.6b` for higher accuracy: `bash wsl/setup-asr.sh --1.7b`.)*
+*(Pass `--1.7b` for Qwen3-ASR 1.7B, or `--backend sherpa` if you want the smaller 700 MB INT8 `sherpa-onnx` archive instead.)*
 
 What this does automatically:
-- Installs `pulseaudio-utils` (`parec`/`pactl`) for WSLg microphone passthrough (`/mnt/wslg/PulseServer`)
-- Installs a tiny CPU-only `sherpa-onnx` venv (~25 MB, no PyTorch/CUDA) and downloads Qwen3-ASR INT8
-- Starts the local OpenAI-compatible server on **`http://127.0.0.1:8001/v1/audio/transcriptions`** and verifies it on real speech
+- Installs `pulseaudio-utils` (`parec`/`pactl`) and `libopenblas-dev` (falls back to pure-C AVX2 if OpenBLAS isn't installed)
+- Compiles `antirez/qwen-asr` into `~/.local/share/fury-llm/libqwen_asr.so` (~160 KB, zero Python ML dependencies!) and downloads `Qwen/Qwen3-ASR-0.6B` safetensors
+- Starts the local OpenAI-compatible server on **`http://127.0.0.1:8001/v1/audio/transcriptions`** (with prompt biasing via `qwen_set_prompt`) and verifies it on real speech
 - Installs the **`fury-voice` OpenCode TUI plugin** into `~/.config/opencode/plugins/fury-voice/` and writes `~/.config/opencode/fury-voice.json` pre-wired to `http://127.0.0.1:8001/v1`
 
 ### 2. Dictate live right inside OpenCode
@@ -141,15 +166,16 @@ Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined
 | Path | Purpose |
 | --- | --- |
 | `wsl/bootstrap.sh` | One-line WSL2 bootstrap (`curl \| bash`): installs `git` if missing, clones repo, runs `wsl/setup-wsl.sh` |
-| `wsl/setup-wsl.sh` | Full WSL2 setup: configures `.wslconfig` & VS Code extensions via WSL interop, copies Roo settings to `Downloads`, installs WSL CUDA Toolkit (toolkit-only), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
+| `wsl/setup-wsl.sh` | Full WSL2 setup: configures `.wslconfig` & VS Code extensions via WSL interop, copies Roo settings to `Downloads`, installs WSL CUDA Toolkit (toolkit-only), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120a -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
+| `wsl/setup-basalt.sh` | One-line WSL2 installer for [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`sm_120` NVFP4/MXFP8 + DSpark drafter for Inkling 2 Mini & Qwen4-35B-A3B) |
 | `setup.cmd` / `setup.ps1` | Optional Windows entrypoints (only needed if you prefer launching from PowerShell/CMD) |
 | `configs/wslconfig.template` | Raises WSL2 RAM cap to `48GB` (of 64GB), enables `localhostForwarding=true` and gradual memory reclaim |
-| `configs/models.env` | Tuned `Qwen3.5-35B-A3B` and `Qwen3-Coder-30B-A3B` Unsloth `UD-Q4_K_XL` profiles + sampling parameters |
+| `configs/models.env` | Tuned Basalt (`basalt-inkling2`, `basalt-qwen4`), `llama.cpp` (`inkling2`, `inkling2-iq3`, `qwen35`, `qwen3-coder`), and pure-C Qwen3-ASR profiles |
 | `configs/opencode.json` | OpenCode provider wired to `http://127.0.0.1:8080/v1` with `tool_call: true`, `output: 16384` |
 | `configs/roo-code-settings.json` | Importable Roo Code profiles (`fury-local-coder` 64k / `fury-local-coder-32k`) with `maxTokens: 16384` |
-| `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`, `asr`) |
-| `wsl/setup-asr.sh` | One-line 100%-WSL2 setup for local CPU Qwen3-ASR (`sherpa-onnx`, 0 MB VRAM), WSLg mic (`parec`), and OpenCode voice plugin |
-| `wsl/asr-server.py` | Minimal persistent OpenAI `/v1/audio/transcriptions` server for Qwen3-ASR on CPU |
+| `wsl/fury-llm` | CLI manager (`start`, `stop`, `status`, `logs`, `pull`, `tune`, `verify`, `opencode`, `asr`) supporting both Basalt and `llama.cpp` |
+| `wsl/setup-asr.sh` | One-line 100%-WSL2 setup for pure-C `antirez/qwen-asr` (`libqwen_asr.so`, ~1–2s load, 0 MB VRAM), WSLg mic (`parec`), and OpenCode voice plugin |
+| `wsl/asr-server.py` | Minimal persistent OpenAI `/v1/audio/transcriptions` server supporting pure-C `libqwen_asr.so` (default) and `sherpa-onnx` fallback |
 | `opencode-plugin/fury-voice/` | Native OpenCode v2 TUI plugin adding a clickable `[ 🎙 Mic ]` button, `Alt+M` hotkey, `/mic` command, and live streaming into the typing bar |
 | `configs/fury-voice.json` | Default voice plugin settings (`baseUrl`, `model`, `hotkey`, VAD timing, WSLg PulseAudio source) |
 | `wsl/verify.py` | Zero-dependency Python end-to-end verification suite (CUDA log scan, `/health`, non-truncated traceback fix, real OpenAI `tool_calls` round-trip, tok/s) |

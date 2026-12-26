@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# fury-llm: Manage local llama-server profiles tuned for HP ZBook Fury
-# (64GB DDR5 RAM + 16GB RTX PRO 4000 Blackwell) inside WSL2.
+# fury-llm: Manage local llama.cpp, Basalt (Blackwell sm_120), and Qwen3-ASR
+# profiles tuned for HP ZBook Fury (64GB DDR5 RAM + 16GB RTX PRO 4000 Blackwell).
 
 INSTALL_DIR="${HOME}/.local/share/fury-llm"
 CONFIG_DIR="${HOME}/.config/fury-llm"
@@ -16,6 +16,7 @@ ASR_PID_FILE="${STATE_DIR}/asr-server.pid"
 ASR_PROFILE_FILE="${STATE_DIR}/asr-active-profile"
 ASR_LOG_FILE="${STATE_DIR}/asr-server.log"
 ASR_VENV_PYTHON="${INSTALL_DIR}/asr-venv/bin/python"
+LIB_QWEN_ASR="${INSTALL_DIR}/libqwen_asr.so"
 ASR_SERVER_SCRIPT="${INSTALL_DIR}/asr-server.py"
 if [[ ! -f "${ASR_SERVER_SCRIPT}" ]]; then
     ASR_SERVER_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/asr-server.py"
@@ -40,17 +41,16 @@ if [[ -f "${OVERRIDES_FILE}" ]]; then
 fi
 
 export LLAMA_CACHE
-mkdir -p "${FURY_MODELS_DIR}" "${LLAMA_CACHE}"
+mkdir -p "${FURY_MODELS_DIR}" "${LLAMA_CACHE}" "${BASALT_MODELS_DIR}"
 
 LLAMA_SERVER_BIN="${LLAMA_SERVER_BIN:-$(command -v llama-server || echo "${HOME}/src/llama.cpp/build/bin/llama-server")}"
-LLAMA_CLI_BIN="${LLAMA_CLI_BIN:-$(command -v llama-cli || echo "${HOME}/src/llama.cpp/build/bin/llama-cli")}"
+BASALT_BIN="${BASALT_BIN:-${BASALT_DIR}/bin/basalt}"
 VERIFY_SCRIPT="${INSTALL_DIR}/verify.py"
 if [[ ! -f "${VERIFY_SCRIPT}" ]]; then
     VERIFY_SCRIPT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/verify.py"
 fi
 
 detect_threads() {
-    # Prefer physical cores (not hyperthreads) for MoE CPU expert matmuls, capped to avoid E-core thrashing.
     local phys=""
     if command -v lscpu >/dev/null 2>&1; then
         phys=$(lscpu -p=CORE 2>/dev/null | grep -v '^#' | sort -u | wc -l || true)
@@ -59,11 +59,21 @@ detect_threads() {
         phys=$(( $(nproc) / 2 ))
         [[ "${phys}" -lt 2 ]] && phys=4
     fi
-    # Cap at 16 threads by default (DDR5 memory bandwidth saturates well before 24+ hybrid threads)
     if [[ "${phys}" -gt 16 ]]; then
         phys=16
     fi
     echo "${FURY_THREADS:-$phys}"
+}
+
+llama_supports_flag() {
+    local flag="$1"
+    [[ -x "${LLAMA_SERVER_BIN}" ]] && "${LLAMA_SERVER_BIN}" --help 2>&1 | grep -q -- "${flag}"
+}
+
+server_is_healthy() {
+    local code
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null || echo "000")
+    [[ "${code}" == "200" ]]
 }
 
 is_running() {
@@ -101,9 +111,10 @@ PY
     fi
 }
 
-find_existing_gguf() {
+find_existing_file() {
     local filename="$1"
-    local direct="${FURY_MODELS_DIR}/${filename}"
+    local primary_dir="$2"
+    local direct="${primary_dir}/${filename}"
     if [[ -f "${direct}" ]]; then
         local sz
         sz=$(stat -c%s "${direct}" 2>/dev/null || echo 0)
@@ -112,7 +123,7 @@ find_existing_gguf() {
             return 0
         fi
     fi
-    # Also check legacy LLAMA_CACHE for any already-downloaded GGUF so we never re-download
+    # Check legacy llama.cpp caches so existing GGUFs are reused without re-downloading
     local candidate=""
     for candidate in "${LLAMA_CACHE}"/*"${filename}" "${HOME}/.cache/llama.cpp"/*"${filename}"; do
         if [[ -f "${candidate}" ]]; then
@@ -130,21 +141,31 @@ find_existing_gguf() {
 ensure_model_downloaded() {
     local filename="$1"
     local url="$2"
+    local target_dir="${3:-$FURY_MODELS_DIR}"
+    mkdir -p "${target_dir}"
     local existing=""
-    if existing=$(find_existing_gguf "${filename}"); then
+    if existing=$(find_existing_file "${filename}" "${target_dir}"); then
         RESOLVED_MODEL_PATH="${existing}"
         return 0
     fi
 
-    local dest="${FURY_MODELS_DIR}/${filename}"
+    local dest="${target_dir}/${filename}"
     local part="${dest}.part"
     echo "Downloading ${filename} via IPv4 curl (resumable) -> ${dest}"
     echo "    URL: ${url}"
-    # Force IPv4 (-4) to avoid llama.cpp / CloudFront IPv6 SYN-SENT stalls, with resumable progress bar
     curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${part}" "${url}"
     mv "${part}" "${dest}"
     echo "[OK] Downloaded ${dest} ($(du -sh "${dest}" | awk '{print $1}'))"
     RESOLVED_MODEL_PATH="${dest}"
+}
+
+build_basalt_ld_path() {
+    local extra=""
+    local d
+    for d in /usr/local/cuda/lib64 /usr/local/cuda-13*/lib64; do
+        [[ -d "$d" ]] && extra="${d}:${extra}"
+    done
+    echo "${extra}${LD_LIBRARY_PATH:-}"
 }
 
 build_server_cmd() {
@@ -153,6 +174,73 @@ build_server_cmd() {
     local cpu_moe_override="${3:-}"
     local threads
     threads=$(detect_threads)
+
+    SERVER_BACKEND="llama"
+    SERVER_BIN="${LLAMA_SERVER_BIN}"
+    SERVER_CWD=""
+
+    case "${profile}" in
+        basalt-inkling2|basalt-qwen4)
+            SERVER_BACKEND="basalt"
+            SERVER_BIN="${BASALT_BIN}"
+            SERVER_CWD="${BASALT_DIR}"
+            if [[ ! -x "${BASALT_BIN}" ]]; then
+                echo "[ERR] Basalt is not installed at ${BASALT_BIN}. Run: bash ~/fury-llm-setup/wsl/setup-basalt.sh" >&2
+                return 1
+            fi
+            if [[ "${profile}" == "basalt-inkling2" ]]; then
+                PROFILE_CTX="${BASALT_INKLING2_CTX}"
+                PROFILE_REASONING="true"
+                ensure_model_downloaded "${BASALT_INKLING2_FILENAME}" "${BASALT_INKLING2_URL}" "${BASALT_MODELS_DIR}"
+                SERVER_ARGS=(
+                    serve
+                    "${RESOLVED_MODEL_PATH}"
+                    --alias "${FURY_ALIAS}"
+                    --host "${FURY_HOST}"
+                    --port "${FURY_PORT}"
+                    --max-context "${BASALT_INKLING2_CTX}"
+                    --kv "${BASALT_INKLING2_KV}"
+                    --vision off
+                    --max-running 1
+                    --checkpoint-pool-mib "${BASALT_CHECKPOINT_POOL_MIB}"
+                    --prompt-cache-root 2048
+                    --reasoning-effort "${BASALT_INKLING2_REASONING_EFFORT}"
+                    --reasoning-budget-tokens "${BASALT_INKLING2_REASONING_BUDGET}"
+                    --answer-room auto
+                    --fit-max-tokens
+                    --health-loading 503
+                )
+            else
+                PROFILE_CTX="${BASALT_QWEN4_CTX}"
+                PROFILE_REASONING="true"
+                ensure_model_downloaded "${BASALT_QWEN4_FILENAME}" "${BASALT_QWEN4_URL}" "${BASALT_MODELS_DIR}"
+                SERVER_ARGS=(
+                    serve
+                    "${RESOLVED_MODEL_PATH}"
+                    --alias "${FURY_ALIAS}"
+                    --host "${FURY_HOST}"
+                    --port "${FURY_PORT}"
+                    --max-context "${BASALT_QWEN4_CTX}"
+                    --kv "${BASALT_QWEN4_KV}"
+                    --vision off
+                    --max-running 1
+                    --checkpoint-pool-mib "${BASALT_CHECKPOINT_POOL_MIB}"
+                    --prompt-cache-root 2048
+                    --reasoning-budget-tokens "${BASALT_QWEN4_REASONING_BUDGET}"
+                    --answer-room auto
+                    --fit-max-tokens
+                    --health-loading 503
+                )
+            fi
+            return 0
+            ;;
+    esac
+
+    # llama.cpp backend
+    if [[ ! -x "${LLAMA_SERVER_BIN}" ]]; then
+        echo "[ERR] llama-server binary not found at ${LLAMA_SERVER_BIN}. Run wsl/setup-wsl.sh first." >&2
+        return 1
+    fi
 
     SERVER_ARGS=(
         --host "${FURY_HOST}"
@@ -169,12 +257,21 @@ build_server_cmd() {
         --metrics
     )
 
+    if [[ "${FURY_CACHE_REUSE:-0}" -gt 0 ]] && llama_supports_flag "--cache-reuse"; then
+        SERVER_ARGS+=(--cache-reuse "${FURY_CACHE_REUSE}")
+    fi
+
+    if [[ "${FURY_MOE_CACHE_MIB:-0}" -gt 0 ]] && llama_supports_flag "--moe-cache-mib"; then
+        SERVER_ARGS+=(--moe-cache-mib "${FURY_MOE_CACHE_MIB}")
+    fi
+
+    local cpu_moe=""
     case "${profile}" in
         qwen35)
             PROFILE_CTX="${QWEN35_CTX}"
             PROFILE_REASONING="true"
             ensure_model_downloaded "${QWEN35_FILENAME}" "${QWEN35_URL}"
-            local cpu_moe="${cpu_moe_override:-$QWEN35_CPU_MOE}"
+            cpu_moe="${cpu_moe_override:-$QWEN35_CPU_MOE}"
             SERVER_ARGS+=(
                 -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN35_CTX}"
@@ -187,18 +284,12 @@ build_server_cmd() {
                 --presence-penalty 0.0
                 --repeat-penalty 1.0
             )
-            if [[ "${auto_fit}" == "1" ]]; then
-                SERVER_ARGS+=(--fit on --fit-target 1024)
-            else
-                # Never combine --fit on with --n-cpu-moe (they conflict in llama.cpp)
-                SERVER_ARGS+=(--fit off -ngl 99 --n-cpu-moe "${cpu_moe}")
-            fi
             ;;
         qwen35-fast)
             PROFILE_CTX="${QWEN35_FAST_CTX}"
             PROFILE_REASONING="false"
             ensure_model_downloaded "${QWEN35_FAST_FILENAME}" "${QWEN35_FAST_URL}"
-            local cpu_moe="${cpu_moe_override:-$QWEN35_FAST_CPU_MOE}"
+            cpu_moe="${cpu_moe_override:-$QWEN35_FAST_CPU_MOE}"
             SERVER_ARGS+=(
                 -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN35_FAST_CTX}"
@@ -211,17 +302,12 @@ build_server_cmd() {
                 --presence-penalty 0.0
                 --repeat-penalty 1.0
             )
-            if [[ "${auto_fit}" == "1" ]]; then
-                SERVER_ARGS+=(--fit on --fit-target 1024)
-            else
-                SERVER_ARGS+=(--fit off -ngl 99 --n-cpu-moe "${cpu_moe}")
-            fi
             ;;
         qwen3-coder)
             PROFILE_CTX="${QWEN3_CODER_CTX}"
             PROFILE_REASONING="false"
             ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
-            local cpu_moe="${cpu_moe_override:-$QWEN3_CODER_CPU_MOE}"
+            cpu_moe="${cpu_moe_override:-$QWEN3_CODER_CPU_MOE}"
             SERVER_ARGS+=(
                 -m "${RESOLVED_MODEL_PATH}"
                 -c "${QWEN3_CODER_CTX}"
@@ -231,24 +317,60 @@ build_server_cmd() {
                 --min-p 0.0
                 --repeat-penalty 1.05
             )
-            if [[ "${auto_fit}" == "1" ]]; then
-                SERVER_ARGS+=(--fit on --fit-target 1024)
-            else
-                SERVER_ARGS+=(--fit off -ngl 99 --n-cpu-moe "${cpu_moe}")
-            fi
+            ;;
+        inkling2)
+            PROFILE_CTX="${INKLING2_CTX}"
+            PROFILE_REASONING="true"
+            ensure_model_downloaded "${INKLING2_FILENAME}" "${INKLING2_URL}"
+            cpu_moe="${cpu_moe_override:-$INKLING2_CPU_MOE}"
+            SERVER_ARGS+=(
+                -m "${RESOLVED_MODEL_PATH}"
+                -c "${INKLING2_CTX}"
+                --temp 1.0
+                --top-p 1.0
+                --top-k 0
+                --min-p 0.0
+                --repeat-penalty 1.0
+            )
+            ;;
+        inkling2-iq3)
+            PROFILE_CTX="${INKLING2_IQ3_CTX}"
+            PROFILE_REASONING="true"
+            ensure_model_downloaded "${INKLING2_IQ3_FILENAME}" "${INKLING2_IQ3_URL}"
+            cpu_moe="${cpu_moe_override:-$INKLING2_IQ3_CPU_MOE}"
+            SERVER_ARGS+=(
+                -m "${RESOLVED_MODEL_PATH}"
+                -c "${INKLING2_IQ3_CTX}"
+                --temp 1.0
+                --top-p 1.0
+                --top-k 0
+                --min-p 0.0
+                --repeat-penalty 1.0
+            )
             ;;
         *)
-            echo "Unknown profile '${profile}'. Valid profiles: qwen35, qwen35-fast, qwen3-coder" >&2
+            echo "Unknown profile '${profile}'." >&2
+            echo "Valid profiles: qwen35, qwen35-fast, qwen3-coder, inkling2, inkling2-iq3, basalt-inkling2, basalt-qwen4" >&2
             return 1
             ;;
     esac
+
+    if [[ "${auto_fit}" == "1" ]]; then
+        SERVER_ARGS+=(--fit on --fit-target 1024)
+    else
+        # Never combine --fit on with --n-cpu-moe (they conflict in llama.cpp)
+        SERVER_ARGS+=(--fit off -ngl 99)
+        if [[ "${cpu_moe}" -gt 0 ]]; then
+            SERVER_ARGS+=(--n-cpu-moe "${cpu_moe}")
+        fi
+    fi
 }
 
 cmd_stop() {
     if is_running; then
         local pid
         pid=$(cat "${PID_FILE}")
-        echo "Stopping llama-server (PID ${pid})..."
+        echo "Stopping LLM server (PID ${pid})..."
         kill "${pid}" 2>/dev/null || true
         for _ in $(seq 1 20); do
             if ! kill -0 "${pid}" 2>/dev/null; then
@@ -263,45 +385,61 @@ cmd_stop() {
         echo "Stopped."
     else
         rm -f "${PID_FILE}" "${PROFILE_FILE}"
-        echo "llama-server is not running."
+        echo "LLM server is not running."
     fi
 }
 
 wait_for_health() {
     local pid="$1"
-    local timeout_sec="${2:-1800}"
+    local timeout_sec="${2:-600}"
     local elapsed=0
-    local printed_dl_hint=0
 
     while [[ "${elapsed}" -lt "${timeout_sec}" ]]; do
         if ! kill -0 "${pid}" 2>/dev/null; then
             echo ""
-            echo "[ERR] llama-server exited prematurely! Last 40 lines of ${LOG_FILE}:" >&2
+            echo "[ERR] Server exited prematurely! Last 40 lines of ${LOG_FILE}:" >&2
             tail -n 40 "${LOG_FILE}" >&2 || true
             rm -f "${PID_FILE}" "${PROFILE_FILE}"
             return 1
         fi
 
-        local health
-        health=$(curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null || true)
-        if echo "${health}" | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+        if server_is_healthy; then
             echo ""
-            echo "[OK] llama-server is ready at http://${FURY_HOST}:${FURY_PORT}/v1 (alias: ${FURY_ALIAS})"
+            echo "[OK] Server is ready at http://${FURY_HOST}:${FURY_PORT}/v1 (alias: ${FURY_ALIAS})"
             return 0
         fi
 
-        if [[ "${elapsed}" -eq 10 && "${printed_dl_hint}" -eq 0 ]]; then
-            echo "    Still starting (if this is the first run, it is downloading the ~18-22GB GGUF)."
-            echo "    Watch live progress in another terminal with: fury-llm logs -f"
-            printed_dl_hint=1
-        fi
-
-        sleep 2
-        elapsed=$((elapsed + 2))
+        sleep 1
+        elapsed=$((elapsed + 1))
     done
 
-    echo "[ERR] Timed out waiting for llama-server after ${timeout_sec}s. Check: fury-llm logs" >&2
+    echo "[ERR] Timed out waiting for server after ${timeout_sec}s. Check: fury-llm logs" >&2
     return 1
+}
+
+warmup_server() {
+    [[ "${FURY_WARMUP:-1}" == "0" ]] && return 0
+    echo "    Warming up GPU context & CUDA graphs (1-token dummy request)..."
+    curl -fsS --max-time 60 \
+        -H "Content-Type: application/json" \
+        -d "{\"model\":\"${FURY_ALIAS}\",\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"max_tokens\":1,\"temperature\":0}" \
+        "http://${FURY_HOST}:${FURY_PORT}/v1/chat/completions" >/dev/null 2>&1 || true
+}
+
+spawn_server_bg() {
+    : > "${LOG_FILE}"
+    if [[ "${SERVER_BACKEND}" == "basalt" ]]; then
+        local ld_path
+        ld_path=$(build_basalt_ld_path)
+        (
+            cd "${SERVER_CWD}"
+            LD_LIBRARY_PATH="${ld_path}" nohup "${SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
+            echo $! > "${PID_FILE}"
+        )
+    else
+        nohup "${SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
+        echo $! > "${PID_FILE}"
+    fi
 }
 
 cmd_start() {
@@ -312,7 +450,7 @@ cmd_start() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            qwen35|qwen35-fast|qwen3-coder)
+            qwen35|qwen35-fast|qwen3-coder|inkling2|inkling2-iq3|basalt-inkling2|basalt-qwen4)
                 profile="$1"
                 shift
                 ;;
@@ -335,54 +473,47 @@ cmd_start() {
         esac
     done
 
-    if [[ ! -x "${LLAMA_SERVER_BIN}" ]]; then
-        echo "[ERR] llama-server binary not found at ${LLAMA_SERVER_BIN}. Run wsl/setup-wsl.sh first." >&2
-        exit 1
-    fi
-
     if is_running; then
         cmd_stop
     fi
 
-    # Guard against an unmanaged/old llama-server (in WSL or Windows via localhostForwarding)
-    # already squatting on FURY_PORT, which would otherwise fool /health checks!
-    if curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
+    if server_is_healthy; then
         local existing_models
         existing_models=$(curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/v1/models" 2>/dev/null || true)
         echo "[ERR] Another server is ALREADY listening on http://${FURY_HOST}:${FURY_PORT}!" >&2
         echo "      Existing /v1/models: ${existing_models:-unknown}" >&2
-        echo "      Stop your old llama-server first:" >&2
-        echo "        - If running in WSL:     pkill -f llama-server" >&2
-        echo "        - If running on Windows: taskkill.exe /IM llama-server.exe /F" >&2
-        echo "      Then re-run: fury-llm start ${profile}" >&2
+        echo "      Stop your old server first:" >&2
+        echo "        - In WSL:     pkill -f llama-server; pkill -f basalt" >&2
+        echo "        - On Windows: taskkill.exe /IM llama-server.exe /F" >&2
         return 1
     fi
 
     build_server_cmd "${profile}" "${auto_fit}" "${cpu_moe_override}"
     sync_opencode_context "${PROFILE_CTX}" "${PROFILE_REASONING}"
 
-    echo "Starting profile '${profile}' (ctx=${PROFILE_CTX}, host=${FURY_HOST}:${FURY_PORT})..."
+    echo "Starting profile '${profile}' (backend=${SERVER_BACKEND}, ctx=${PROFILE_CTX}, host=${FURY_HOST}:${FURY_PORT})..."
     if [[ "${foreground}" -eq 1 ]]; then
         echo "${profile}" > "${PROFILE_FILE}"
-        exec "${LLAMA_SERVER_BIN}" "${SERVER_ARGS[@]}"
+        if [[ "${SERVER_BACKEND}" == "basalt" ]]; then
+            cd "${SERVER_CWD}"
+            LD_LIBRARY_PATH="$(build_basalt_ld_path)" exec "${SERVER_BIN}" "${SERVER_ARGS[@]}"
+        else
+            exec "${SERVER_BIN}" "${SERVER_ARGS[@]}"
+        fi
     fi
 
-    : > "${LOG_FILE}"
-    nohup "${LLAMA_SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
-    local pid=$!
-    echo "${pid}" > "${PID_FILE}"
+    spawn_server_bg
+    local pid
+    pid=$(cat "${PID_FILE}")
     echo "${profile}" > "${PROFILE_FILE}"
 
-    if ! wait_for_health "${pid}" 1800; then
-        # Automatic safety fallback: if explicit --n-cpu-moe OOM'd on this machine's free VRAM, retry with --fit on
-        if [[ "${auto_fit}" != "1" ]] && grep -qiE "out of memory|cudaMalloc failed|failed to allocate" "${LOG_FILE}" 2>/dev/null; then
+    if ! wait_for_health "${pid}" 600; then
+        if [[ "${SERVER_BACKEND}" == "llama" && "${auto_fit}" != "1" ]] && grep -qiE "out of memory|cudaMalloc failed|failed to allocate" "${LOG_FILE}" 2>/dev/null; then
             echo ""
             echo "[WARN] Detected VRAM OOM with explicit --n-cpu-moe. Retrying automatically with --fit on --fit-target 1024..."
             build_server_cmd "${profile}" "1" ""
-            : > "${LOG_FILE}"
-            nohup "${LLAMA_SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
-            pid=$!
-            echo "${pid}" > "${PID_FILE}"
+            spawn_server_bg
+            pid=$(cat "${PID_FILE}")
             echo "${profile} (auto-fit)" > "${PROFILE_FILE}"
             wait_for_health "${pid}" 600
         else
@@ -390,9 +521,11 @@ cmd_start() {
         fi
     fi
 
-    if grep -qi "converting K and V to f16 instead" "${LOG_FILE}" 2>/dev/null; then
+    if [[ "${SERVER_BACKEND}" == "llama" ]] && grep -qi "converting K and V to f16 instead" "${LOG_FILE}" 2>/dev/null; then
         echo "[WARN] FlashAttention quantized KV kernel warning detected in log! Rebuild llama.cpp with -DGGML_CUDA_FA_ALL_QUANTS=ON."
     fi
+
+    warmup_server
 }
 
 cmd_pull() {
@@ -404,12 +537,24 @@ cmd_pull() {
         qwen3-coder)
             ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
             ;;
+        inkling2)
+            ensure_model_downloaded "${INKLING2_FILENAME}" "${INKLING2_URL}"
+            ;;
+        inkling2-iq3)
+            ensure_model_downloaded "${INKLING2_IQ3_FILENAME}" "${INKLING2_IQ3_URL}"
+            ;;
+        basalt-inkling2)
+            ensure_model_downloaded "${BASALT_INKLING2_FILENAME}" "${BASALT_INKLING2_URL}" "${BASALT_MODELS_DIR}"
+            ;;
+        basalt-qwen4)
+            ensure_model_downloaded "${BASALT_QWEN4_FILENAME}" "${BASALT_QWEN4_URL}" "${BASALT_MODELS_DIR}"
+            ;;
         both)
             ensure_model_downloaded "${QWEN35_FILENAME}" "${QWEN35_URL}"
             ensure_model_downloaded "${QWEN3_CODER_FILENAME}" "${QWEN3_CODER_URL}"
             ;;
         *)
-            echo "Usage: fury-llm pull <qwen35|qwen3-coder|both>" >&2
+            echo "Usage: fury-llm pull <qwen35|qwen3-coder|inkling2|inkling2-iq3|basalt-inkling2|basalt-qwen4|both>" >&2
             exit 1
             ;;
     esac
@@ -459,37 +604,42 @@ cmd_tune() {
     local var_name=""
     case "${profile}" in
         qwen35|qwen35-fast)
-            candidates=(26 22 18 14 10)
+            candidates=(22 18 14 10 6 2 0)
             var_name="QWEN35_CPU_MOE"
             ;;
         qwen3-coder)
-            candidates=(26 22 18 14 10)
+            candidates=(22 18 14 10 6 2 0)
             var_name="QWEN3_CODER_CPU_MOE"
             ;;
+        inkling2)
+            candidates=(8 4 2 0)
+            var_name="INKLING2_CPU_MOE"
+            ;;
         *)
-            echo "Usage: fury-llm tune <qwen35|qwen3-coder>" >&2
+            echo "Usage: fury-llm tune <qwen35|qwen3-coder|inkling2>" >&2
+            echo "Note: Basalt profiles auto-size VRAM/RAM expert placement natively." >&2
             exit 1
             ;;
     esac
 
     echo "================================================================"
-    echo "  Empirical VRAM/MoE Auto-Tuner for '${profile}'"
-    echo "  Tests decreasing --n-cpu-moe (more experts in 16GB VRAM) until"
-    echo "  VRAM fills up, then locks in the fastest stable setting."
+    echo "  Empirical TTFT + Decode Auto-Tuner for '${profile}'"
+    echo "  Sweeps --n-cpu-moe downward (more experts on GPU -> faster TTFT)"
+    echo "  using a realistic ~1.5k-token prompt until VRAM fills up."
     echo "================================================================"
 
     local best_n=""
-    local best_tps="0"
+    local best_score="0"
+    local best_summary=""
 
     for n in "${candidates[@]}"; do
         echo ""
         echo "--- Testing --n-cpu-moe ${n} ---"
         cmd_stop >/dev/null 2>&1 || true
         build_server_cmd "${profile}" "0" "${n}"
-        : > "${LOG_FILE}"
-        nohup "${LLAMA_SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
-        local pid=$!
-        echo "${pid}" > "${PID_FILE}"
+        spawn_server_bg
+        local pid
+        pid=$(cat "${PID_FILE}")
         echo "${profile}" > "${PROFILE_FILE}"
 
         if ! wait_for_health "${pid}" 180 >/dev/null 2>&1; then
@@ -498,27 +648,31 @@ cmd_tune() {
             break
         fi
 
-        local tps
-        tps=$(python3 "${VERIFY_SCRIPT}" --base-url "http://${FURY_HOST}:${FURY_PORT}" --model "${FURY_ALIAS}" --bench-only 2>/dev/null || echo "0")
-        echo "    [OK] --n-cpu-moe ${n} -> decode speed: ${tps} tok/s"
+        warmup_server >/dev/null 2>&1 || true
+        local metrics tps ttft ptps score
+        metrics=$(python3 "${VERIFY_SCRIPT}" --base-url "http://${FURY_HOST}:${FURY_PORT}" --model "${FURY_ALIAS}" --ttft-bench 2>/dev/null || echo "0 999 0")
+        read -r tps ttft ptps <<< "${metrics}"
+        echo "    [OK] --n-cpu-moe ${n} -> TTFT: ${ttft}s | prompt: ${ptps} tok/s | decode: ${tps} tok/s"
 
+        # Score favors lower TTFT heavily while keeping high decode speed
+        score=$(python3 -c "t=float('${tps}'); s=max(0.1, float('${ttft}')); print(f'{t / (s ** 0.7):.4f}')" 2>/dev/null || echo "0")
         local is_better
-        is_better=$(python3 -c "print(1 if float('${tps}') > float('${best_tps}') else 0)" 2>/dev/null || echo "0")
+        is_better=$(python3 -c "print(1 if float('${score}') > float('${best_score}') else 0)" 2>/dev/null || echo "0")
         if [[ "${is_better}" == "1" ]]; then
-            best_tps="${tps}"
+            best_score="${score}"
             best_n="${n}"
+            best_summary="TTFT=${ttft}s, prompt=${ptps} tok/s, decode=${tps} tok/s"
         fi
     done
 
     if [[ -z "${best_n}" ]]; then
         echo "[WARN] None of the explicit --n-cpu-moe values fit. Enabling FURY_AUTO_FIT=1 in ${OVERRIDES_FILE}."
-        best_n="auto"
         grep -v '^FURY_AUTO_FIT=' "${OVERRIDES_FILE}" 2>/dev/null > "${OVERRIDES_FILE}.tmp" || true
         echo "FURY_AUTO_FIT=1" >> "${OVERRIDES_FILE}.tmp"
         mv "${OVERRIDES_FILE}.tmp" "${OVERRIDES_FILE}"
     else
         echo ""
-        echo "[WINNER] Fastest stable setting for ${profile}: --n-cpu-moe ${best_n} (${best_tps} tok/s)"
+        echo "[WINNER] Best TTFT+decode for ${profile}: --n-cpu-moe ${best_n} (${best_summary})"
         grep -v "^${var_name}=" "${OVERRIDES_FILE}" 2>/dev/null | grep -v '^FURY_AUTO_FIT=' | grep -v '^QWEN35_FAST_CPU_MOE=' > "${OVERRIDES_FILE}.tmp" || true
         echo "${var_name}=${best_n}" >> "${OVERRIDES_FILE}.tmp"
         if [[ "${var_name}" == "QWEN35_CPU_MOE" ]]; then
@@ -529,10 +683,8 @@ cmd_tune() {
         echo "Saved to ${OVERRIDES_FILE}."
     fi
 
-    # Reload updated overrides before restarting the server
     # shellcheck disable=SC1090
     source "${OVERRIDES_FILE}"
-
     echo "Restarting ${profile} with tuned settings..."
     cmd_start "${profile}"
 }
@@ -545,8 +697,14 @@ cmd_opencode() {
     if [[ -S /mnt/wslg/PulseServer && -z "${PULSE_SERVER:-}" ]]; then
         export PULSE_SERVER="/mnt/wslg/PulseServer"
     fi
-    if ! curl -fsS --max-time 2 "http://${FURY_HOST}:${FURY_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
-        echo "llama-server is not running yet; starting default profile 'qwen35'..."
+    # Keep OpenCode strictly local by default (no background models.dev / autoupdate / share calls)
+    if [[ "${FURY_OPENCODE_OFFLINE:-1}" == "1" ]]; then
+        export OPENCODE_DISABLE_AUTOUPDATE=1
+        export OPENCODE_DISABLE_MODELS_FETCH=1
+        export OPENCODE_DISABLE_SHARE=1
+    fi
+    if ! server_is_healthy; then
+        echo "No LLM server running on :${FURY_PORT}; starting default profile 'qwen35'..."
         cmd_start qwen35
     fi
     exec opencode "$@"
@@ -556,25 +714,37 @@ cmd_models() {
     cat << EOF
 Configured profiles (override in ${OVERRIDES_FILE}):
 
-  qwen35       ${QWEN35_FILENAME}
-               ctx=${QWEN35_CTX}, --n-cpu-moe=${QWEN35_CPU_MOE}, reasoning_budget=${QWEN35_REASONING_BUDGET}
-               Best for: debugging tracebacks, multi-step reasoning, agentic edits.
+  --- Basalt Blackwell-native (sm_120 only — FASTEST TTFT & decode!) ---
+  basalt-inkling2  ${BASALT_INKLING2_FILENAME} (19.6 GB, NVFP4/MXFP8 + DSpark drafter)
+                   ctx=${BASALT_INKLING2_CTX}, kv=${BASALT_INKLING2_KV}, effort=${BASALT_INKLING2_REASONING_EFFORT}
+                   Install once: bash ~/fury-llm-setup/wsl/setup-basalt.sh
 
-  qwen35-fast  ${QWEN35_FAST_FILENAME}
-               ctx=${QWEN35_FAST_CTX}, --n-cpu-moe=${QWEN35_FAST_CPU_MOE}, thinking=OFF
-               Best for: instant Q&A and fast tool loops (reuses qwen35 GGUF).
+  basalt-qwen4     ${BASALT_QWEN4_FILENAME} (NVFP4 + Blackwell kernels)
+                   ctx=${BASALT_QWEN4_CTX}, kv=${BASALT_QWEN4_KV}
 
-  qwen3-coder  ${QWEN3_CODER_FILENAME}
-               ctx=${QWEN3_CODER_CTX}, --n-cpu-moe=${QWEN3_CODER_CPU_MOE}, non-thinking coder MoE
-               Best for: fast pure code edits with zero thinking-token overhead.
+  --- llama.cpp GGUF profiles (works on Blackwell + non-Blackwell GPUs) ---
+  inkling2         ${INKLING2_FILENAME} (~13.6 GB, fits almost/fully in 16GB VRAM)
+                   ctx=${INKLING2_CTX}, --n-cpu-moe=${INKLING2_CPU_MOE}
 
-Models dir:    ${FURY_MODELS_DIR} (also checks ${LLAMA_CACHE})
+  inkling2-iq3     ${INKLING2_IQ3_FILENAME} (~11.7 GB, 100% in 16GB VRAM -> 0 CPU offload!)
+                   ctx=${INKLING2_IQ3_CTX}, --n-cpu-moe=${INKLING2_IQ3_CPU_MOE}
+
+  qwen35           ${QWEN35_FILENAME} (~22.2 GB)
+                   ctx=${QWEN35_CTX}, --n-cpu-moe=${QWEN35_CPU_MOE}, reasoning_budget=${QWEN35_REASONING_BUDGET}
+
+  qwen35-fast      ${QWEN35_FAST_FILENAME} (thinking=OFF, reuses qwen35 GGUF)
+                   ctx=${QWEN35_FAST_CTX}, --n-cpu-moe=${QWEN35_FAST_CPU_MOE}
+
+  qwen3-coder      ${QWEN3_CODER_FILENAME} (~17.7 GB, non-thinking coder MoE)
+                   ctx=${QWEN3_CODER_CTX}, --n-cpu-moe=${QWEN3_CODER_CPU_MOE}
+
+Models dir:    ${FURY_MODELS_DIR} (Basalt: ${BASALT_MODELS_DIR})
 Active alias:  ${FURY_ALIAS} (http://${FURY_HOST}:${FURY_PORT}/v1)
 EOF
 }
 
 # ---------------------------------------------------------------------------
-# Local Qwen3-ASR (CPU-only via sherpa-onnx, 0 MB VRAM)
+# Local Qwen3-ASR (CPU-only, 0 MB VRAM — default: pure-C antirez/qwen-asr)
 # ---------------------------------------------------------------------------
 asr_is_running() {
     if [[ -f "${ASR_PID_FILE}" ]]; then
@@ -589,7 +759,68 @@ asr_is_running() {
 
 ensure_asr_model() {
     local variant="${1:-0.6b}"
+    local backend="${2:-$FURY_ASR_BACKEND}"
     mkdir -p "${FURY_ASR_MODELS_DIR}"
+
+    if [[ "${backend}" == "c" ]]; then
+        case "${variant}" in
+            0.6b|0.6B|small)
+                ASR_RESOLVED_DIR="${ASR_C_06B_DIR}"
+                ASR_MODEL_ID="qwen3-asr-0.6b"
+                if [[ -s "${ASR_RESOLVED_DIR}/model.safetensors" && -s "${ASR_RESOLVED_DIR}/vocab.json" ]]; then
+                    return 0
+                fi
+                mkdir -p "${ASR_RESOLVED_DIR}"
+                local base="https://huggingface.co/${ASR_C_06B_REPO}/resolve/main"
+                local files=("config.json" "generation_config.json" "model.safetensors" "vocab.json" "merges.txt")
+                echo "Downloading Qwen3-ASR 0.6B safetensors (~1.8 GB, mmap fast-load) -> ${ASR_RESOLVED_DIR}"
+                for rel in "${files[@]}"; do
+                    local dst="${ASR_RESOLVED_DIR}/${rel}"
+                    if [[ ! -s "${dst}" ]]; then
+                        echo "    -> ${rel}"
+                        curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${dst}.part" "${base}/${rel}"
+                        mv "${dst}.part" "${dst}"
+                    fi
+                done
+                echo "[OK] Ready at ${ASR_RESOLVED_DIR}"
+                ;;
+            1.7b|1.7B|large)
+                ASR_RESOLVED_DIR="${ASR_C_17B_DIR}"
+                ASR_MODEL_ID="qwen3-asr-1.7b"
+                if [[ -s "${ASR_RESOLVED_DIR}/model-00002-of-00002.safetensors" && -s "${ASR_RESOLVED_DIR}/vocab.json" ]]; then
+                    return 0
+                fi
+                mkdir -p "${ASR_RESOLVED_DIR}"
+                local base="https://huggingface.co/${ASR_C_17B_REPO}/resolve/main"
+                local files=(
+                    "config.json"
+                    "generation_config.json"
+                    "model.safetensors.index.json"
+                    "model-00001-of-00002.safetensors"
+                    "model-00002-of-00002.safetensors"
+                    "vocab.json"
+                    "merges.txt"
+                )
+                echo "Downloading Qwen3-ASR 1.7B safetensors (~4.4 GB, mmap fast-load) -> ${ASR_RESOLVED_DIR}"
+                for rel in "${files[@]}"; do
+                    local dst="${ASR_RESOLVED_DIR}/${rel}"
+                    if [[ ! -s "${dst}" ]]; then
+                        echo "    -> ${rel}"
+                        curl -4 -fL -C - --retry 5 --retry-delay 3 --progress-bar -o "${dst}.part" "${base}/${rel}"
+                        mv "${dst}.part" "${dst}"
+                    fi
+                done
+                echo "[OK] Ready at ${ASR_RESOLVED_DIR}"
+                ;;
+            *)
+                echo "Unknown ASR model '${variant}'. Valid options: 0.6b, 1.7b" >&2
+                return 1
+                ;;
+        esac
+        return 0
+    fi
+
+    # sherpa-onnx fallback backend
     case "${variant}" in
         0.6b|0.6B|small)
             ASR_RESOLVED_DIR="${ASR_06B_DIR}"
@@ -668,12 +899,17 @@ cmd_asr_stop() {
 
 cmd_asr_start() {
     local variant="0.6b"
+    local backend="${FURY_ASR_BACKEND}"
     local foreground=0
     while [[ $# -gt 0 ]]; do
         case "$1" in
             0.6b|0.6B|small|1.7b|1.7B|large)
                 variant="$1"
                 shift
+                ;;
+            --backend)
+                backend="${2:-c}"
+                shift 2
                 ;;
             --fg)
                 foreground=1
@@ -686,9 +922,18 @@ cmd_asr_start() {
         esac
     done
 
-    if [[ ! -x "${ASR_VENV_PYTHON}" ]]; then
-        echo "[ERR] ASR venv not installed yet. Run: bash ~/fury-llm-setup/wsl/setup-asr.sh" >&2
-        exit 1
+    local py_bin="python3"
+    if [[ "${backend}" == "c" ]]; then
+        if [[ ! -f "${LIB_QWEN_ASR}" ]]; then
+            echo "[ERR] ${LIB_QWEN_ASR} not built yet. Run: bash ~/fury-llm-setup/wsl/setup-asr.sh" >&2
+            exit 1
+        fi
+    else
+        if [[ ! -x "${ASR_VENV_PYTHON}" ]]; then
+            echo "[ERR] sherpa-onnx venv not installed. Run: bash ~/fury-llm-setup/wsl/setup-asr.sh --backend sherpa" >&2
+            exit 1
+        fi
+        py_bin="${ASR_VENV_PYTHON}"
     fi
 
     if asr_is_running; then
@@ -700,9 +945,8 @@ cmd_asr_start() {
         return 1
     fi
 
-    ensure_asr_model "${variant}"
+    ensure_asr_model "${variant}" "${backend}"
 
-    # Keep OpenCode voice plugin config in sync with the active ASR model
     local voice_cfg="${HOME}/.config/opencode/fury-voice.json"
     if [[ -f "${voice_cfg}" ]] && command -v python3 >/dev/null 2>&1; then
         python3 - "${voice_cfg}" "${ASR_MODEL_ID}" "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1" << 'PY' 2>/dev/null || true
@@ -720,6 +964,8 @@ PY
 
     local args=(
         "${ASR_SERVER_SCRIPT}"
+        --backend "${backend}"
+        --lib-path "${LIB_QWEN_ASR}"
         --model-dir "${ASR_RESOLVED_DIR}"
         --model-id "${ASR_MODEL_ID}"
         --host "${FURY_ASR_HOST}"
@@ -727,17 +973,17 @@ PY
         --threads "${FURY_ASR_THREADS}"
     )
 
-    echo "Starting Qwen3-ASR (${ASR_MODEL_ID}, CPU-only, 0 MB VRAM) on http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1 ..."
+    echo "Starting Qwen3-ASR (${ASR_MODEL_ID}, backend=${backend}, CPU-only, 0 MB VRAM) on http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1 ..."
     if [[ "${foreground}" -eq 1 ]]; then
-        echo "${ASR_MODEL_ID}" > "${ASR_PROFILE_FILE}"
-        exec "${ASR_VENV_PYTHON}" "${args[@]}"
+        echo "${ASR_MODEL_ID} (${backend})" > "${ASR_PROFILE_FILE}"
+        exec "${py_bin}" "${args[@]}"
     fi
 
     : > "${ASR_LOG_FILE}"
-    nohup "${ASR_VENV_PYTHON}" "${args[@]}" > "${ASR_LOG_FILE}" 2>&1 &
+    nohup "${py_bin}" "${args[@]}" > "${ASR_LOG_FILE}" 2>&1 &
     local pid=$!
     echo "${pid}" > "${ASR_PID_FILE}"
-    echo "${ASR_MODEL_ID}" > "${ASR_PROFILE_FILE}"
+    echo "${ASR_MODEL_ID} (${backend})" > "${ASR_PROFILE_FILE}"
 
     for _ in $(seq 1 90); do
         if ! kill -0 "${pid}" 2>/dev/null; then
@@ -747,7 +993,9 @@ PY
             return 1
         fi
         if curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null | grep -Eq '"status"[[:space:]]*:[[:space:]]*"ok"'; then
-            echo "[OK] Qwen3-ASR ready at http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions (model: ${ASR_MODEL_ID})"
+            local health
+            health=$(curl -fsS --max-time 2 "http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/health" 2>/dev/null || true)
+            echo "[OK] Qwen3-ASR ready at http://${FURY_ASR_HOST}:${FURY_ASR_PORT}/v1/audio/transcriptions (${health})"
             return 0
         fi
         sleep 1
@@ -786,7 +1034,9 @@ cmd_asr_logs() {
 
 cmd_asr_test() {
     local wav="${1:-}"
-    if [[ -z "${wav}" && -f "${ASR_06B_DIR}/test_wavs/0.wav" ]]; then
+    if [[ -z "${wav}" && -f "${HOME}/src/qwen-asr/samples/jfk.wav" ]]; then
+        wav="${HOME}/src/qwen-asr/samples/jfk.wav"
+    elif [[ -z "${wav}" && -f "${ASR_06B_DIR}/test_wavs/0.wav" ]]; then
         wav="${ASR_06B_DIR}/test_wavs/0.wav"
     fi
 
@@ -855,7 +1105,7 @@ cmd_asr() {
         test)     cmd_asr_test "$@" ;;
         mic-test) cmd_asr_mic_test "$@" ;;
         *)
-            echo "Usage: fury-llm asr <start [0.6b|1.7b] [--fg]|stop|status|logs [-f]|test [wav]|mic-test [secs]>" >&2
+            echo "Usage: fury-llm asr <start [0.6b|1.7b] [--backend c|sherpa] [--fg]|stop|status|logs [-f]|test [wav]|mic-test [secs]>" >&2
             exit 1
             ;;
     esac
@@ -863,20 +1113,22 @@ cmd_asr() {
 
 usage() {
     cat << 'EOF'
-fury-llm - Local llama.cpp + Qwen3-ASR manager for HP ZBook Fury (16GB Blackwell + 64GB RAM)
+fury-llm - Local llama.cpp, Basalt (Blackwell), & Qwen3-ASR manager for HP ZBook Fury
 
 Usage:
-  fury-llm start [qwen35|qwen35-fast|qwen3-coder] [--auto-fit] [--cpu-moe N] [--fg]
+  fury-llm start <profile> [--auto-fit] [--cpu-moe N] [--fg]
+      Basalt (Blackwell sm_120):  basalt-inkling2 | basalt-qwen4
+      llama.cpp (GGUF):           inkling2 | inkling2-iq3 | qwen35 | qwen35-fast | qwen3-coder
   fury-llm stop
   fury-llm status
   fury-llm logs [-f]
-  fury-llm pull <qwen35|qwen3-coder|both>
-  fury-llm tune [qwen35|qwen3-coder]     Empirically benchmark & save fastest VRAM/MoE split
-  fury-llm verify                        Prove CUDA kernels, tok/s, reasoning, and tool calls
-  fury-llm opencode [args...]            Ensure server is up and launch OpenCode TUI
-  fury-llm models                        Show configured profiles & overrides
-  fury-llm asr start [0.6b|1.7b]         Start local CPU Qwen3-ASR on http://127.0.0.1:8001/v1
-  fury-llm asr <stop|status|logs|test>   Manage & test local Qwen3-ASR dictation server
+  fury-llm pull <profile|both>
+  fury-llm tune [qwen35|qwen3-coder|inkling2]   Sweep --n-cpu-moe for lowest TTFT + fastest decode
+  fury-llm verify                               Prove GPU active, TTFT, reasoning, and tool calls
+  fury-llm opencode [args...]                   Ensure server is up and launch offline OpenCode TUI
+  fury-llm models                               Show configured profiles & overrides
+  fury-llm asr start [0.6b|1.7b] [--backend c|sherpa]
+  fury-llm asr <stop|status|logs|test|mic-test>
 EOF
 }
 

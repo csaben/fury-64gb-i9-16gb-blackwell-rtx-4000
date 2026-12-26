@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 """
-Minimal warm CPU OpenAI-compatible transcription server for Qwen3-ASR via sherpa-onnx.
+Minimal warm CPU OpenAI-compatible transcription server for Qwen3-ASR.
 
-Runs 100% on CPU (0 MB GPU VRAM) so it coexists cleanly with llama-server on 16GB VRAM GPUs.
-Compatible with sucklesswhispr, OpenWhispr, and any OpenAI /v1/audio/transcriptions client.
+Supports two CPU backends (both 0 MB GPU VRAM so llama-server / Basalt keep all 16 GB):
+  - c      (DEFAULT): antirez/qwen-asr compiled as libqwen_asr.so + OpenBLAS via ctypes.
+                      Loads in ~1-2s via mmap safetensors (vs 20-40s ONNX graph compile)
+                      and supports prompt biasing via qwen_set_prompt().
+  - sherpa (FALLBACK): sherpa-onnx INT8 ONNX runtime.
 
 Endpoints:
   GET  /health
@@ -13,6 +16,8 @@ Endpoints:
 
 import argparse
 import array
+import ctypes
+import ctypes.util
 import email.parser
 import email.policy
 import io
@@ -26,53 +31,12 @@ import time
 import wave
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+from typing import Dict, List, Optional, Tuple, Union
 
 try:
     import numpy as np
 except ImportError:
     np = None  # type: ignore[assignment]
-
-import sherpa_onnx
-
-
-def find_model_file(model_dir: Path, candidates: Tuple[str, ...]) -> Path:
-    for name in candidates:
-        p = model_dir / name
-        if p.is_file():
-            return p
-    raise FileNotFoundError(f"None of {candidates} found in {model_dir}")
-
-
-def load_recognizer(model_dir: Path, num_threads: int, max_total_len: int, max_new_tokens: int):
-    conv_frontend = find_model_file(model_dir, ("conv_frontend.onnx", "conv_frontend.int8.onnx"))
-    encoder = find_model_file(model_dir, ("encoder.int8.onnx", "encoder.onnx"))
-    decoder = find_model_file(model_dir, ("decoder.int8.onnx", "decoder.onnx"))
-    tokenizer = model_dir / "tokenizer"
-    if not tokenizer.is_dir():
-        raise FileNotFoundError(f"Tokenizer directory not found at {tokenizer}")
-
-    print(
-        f"[asr] Loading Qwen3-ASR from {model_dir} (provider=cpu, threads={num_threads})...",
-        flush=True,
-    )
-    t0 = time.perf_counter()
-    recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
-        conv_frontend=str(conv_frontend),
-        encoder=str(encoder),
-        decoder=str(decoder),
-        tokenizer=str(tokenizer),
-        num_threads=num_threads,
-        sample_rate=16000,
-        feature_dim=128,
-        decoding_method="greedy_search",
-        provider="cpu",
-        max_total_len=max_total_len,
-        max_new_tokens=max_new_tokens,
-    )
-    print(f"[asr] Model loaded in {time.perf_counter() - t0:.2f}s (0 MB VRAM).", flush=True)
-    return recognizer
-
 
 AudioSamples = Union["np.ndarray", List[float]]
 
@@ -141,7 +105,7 @@ def _pcm_bytes_to_float_samples(frames: bytes, sampwidth: int, channels: int, ra
 
 
 def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[AudioSamples, int]:
-    """Decode WAV directly via stdlib wave (using numpy if installed); fall back to ffmpeg for non-WAV formats."""
+    """Decode WAV directly via stdlib wave (using numpy if installed); fall back to ffmpeg."""
     if len(raw_bytes) >= 12 and raw_bytes[:4] == b"RIFF" and raw_bytes[8:12] == b"WAVE":
         try:
             with wave.open(io.BytesIO(raw_bytes), "rb") as wf:
@@ -153,7 +117,6 @@ def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[AudioSamples, int]:
         except Exception:
             pass
 
-    # Fallback: ffmpeg transcode to 16 kHz mono s16le PCM
     proc = subprocess.run(
         [
             "ffmpeg",
@@ -182,7 +145,7 @@ def decode_audio_to_16k_float32(raw_bytes: bytes) -> Tuple[AudioSamples, int]:
 
 
 def parse_multipart(content_type: str, body: bytes) -> Tuple[Optional[bytes], Dict[str, str]]:
-    """Parse multipart/form-data using Python stdlib email parser (no deprecated cgi)."""
+    """Parse multipart/form-data using Python stdlib email parser."""
     header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
     msg = email.parser.BytesParser(policy=email.policy.default).parsebytes(header + body)
     if not msg.is_multipart():
@@ -206,26 +169,165 @@ def parse_multipart(content_type: str, body: bytes) -> Tuple[Optional[bytes], Di
 
 def clean_text(raw: str) -> str:
     text = raw.strip()
-    # Strip any Qwen3-ASR language prefix marker if present
     text = re.sub(r"^.*?<asr_text>", "", text, flags=re.DOTALL).strip()
     return text
 
 
+# ---------------------------------------------------------------------------
+# Backend 1: Pure C antirez/qwen-asr (libqwen_asr.so + OpenBLAS, ~1-2s load)
+# ---------------------------------------------------------------------------
+class PureCQwenASR:
+    def __init__(self, lib_path: Path, model_dir: Path, num_threads: int):
+        os.environ["OPENBLAS_NUM_THREADS"] = str(num_threads)
+        os.environ["OMP_NUM_THREADS"] = str(num_threads)
+
+        libc_name = ctypes.util.find_library("c") or "libc.so.6"
+        self.libc = ctypes.CDLL(libc_name)
+        self.libc.free.argtypes = [ctypes.c_void_p]
+        self.libc.free.restype = None
+
+        self.lib = ctypes.CDLL(str(lib_path))
+        self.lib.qwen_load.argtypes = [ctypes.c_char_p]
+        self.lib.qwen_load.restype = ctypes.c_void_p
+        self.lib.qwen_free.argtypes = [ctypes.c_void_p]
+        self.lib.qwen_free.restype = None
+        self.lib.qwen_transcribe_audio.argtypes = [
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_float),
+            ctypes.c_int,
+        ]
+        self.lib.qwen_transcribe_audio.restype = ctypes.c_void_p
+
+        self._has_set_prompt = hasattr(self.lib, "qwen_set_prompt")
+        if self._has_set_prompt:
+            self.lib.qwen_set_prompt.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.lib.qwen_set_prompt.restype = ctypes.c_int
+
+        self._has_set_lang = hasattr(self.lib, "qwen_set_force_language")
+        if self._has_set_lang:
+            self.lib.qwen_set_force_language.argtypes = [ctypes.c_void_p, ctypes.c_char_p]
+            self.lib.qwen_set_force_language.restype = ctypes.c_int
+
+        # Optional thread setter if exposed by antirez/qwen-asr
+        if hasattr(self.lib, "qwen_set_threads"):
+            self.lib.qwen_set_threads.argtypes = [ctypes.c_int]
+            self.lib.qwen_set_threads.restype = None
+            self.lib.qwen_set_threads(num_threads)
+
+        print(
+            f"[asr] Loading pure-C Qwen3-ASR ({lib_path.name}) from {model_dir} (threads={num_threads})...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        self.ctx = self.lib.qwen_load(str(model_dir).encode("utf-8"))
+        if not self.ctx:
+            raise RuntimeError(f"qwen_load failed for {model_dir}")
+        self.load_sec = time.perf_counter() - t0
+        self._last_prompt = ""
+        self._last_lang = ""
+        print(f"[asr] Pure-C Qwen3-ASR loaded in {self.load_sec:.2f}s (0 MB VRAM).", flush=True)
+
+    def transcribe(self, audio: AudioSamples, sample_rate: int, prompt: str = "", language: str = "") -> str:
+        if sample_rate != 16000:
+            raise ValueError(f"Expected 16000 Hz audio, got {sample_rate}")
+        if self._has_set_prompt and prompt != self._last_prompt:
+            self.lib.qwen_set_prompt(self.ctx, prompt.encode("utf-8") if prompt else b"")
+            self._last_prompt = prompt
+        if self._has_set_lang and language != self._last_lang:
+            lang_arg = language.encode("utf-8") if language and language.lower() != "auto" else b""
+            self.lib.qwen_set_force_language(self.ctx, lang_arg)
+            self._last_lang = language
+
+        if np is not None and isinstance(audio, np.ndarray):
+            arr = np.ascontiguousarray(audio, dtype=np.float32)
+            ptr = arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            n = int(arr.size)
+        else:
+            n = len(audio)
+            c_arr = (ctypes.c_float * n)(*audio)
+            ptr = c_arr
+
+        out_ptr = self.lib.qwen_transcribe_audio(self.ctx, ptr, n)
+        if not out_ptr:
+            return ""
+        try:
+            raw = ctypes.cast(out_ptr, ctypes.c_char_p).value or b""
+            return clean_text(raw.decode("utf-8", errors="replace"))
+        finally:
+            self.libc.free(out_ptr)
+
+    def close(self) -> None:
+        if getattr(self, "ctx", None):
+            self.lib.qwen_free(self.ctx)
+            self.ctx = None
+
+
+# ---------------------------------------------------------------------------
+# Backend 2: sherpa-onnx INT8 fallback
+# ---------------------------------------------------------------------------
+def _find_model_file(model_dir: Path, candidates: Tuple[str, ...]) -> Path:
+    for name in candidates:
+        p = model_dir / name
+        if p.is_file():
+            return p
+    raise FileNotFoundError(f"None of {candidates} found in {model_dir}")
+
+
+class SherpaQwenASR:
+    def __init__(self, model_dir: Path, num_threads: int, max_total_len: int, max_new_tokens: int):
+        import sherpa_onnx  # lazy import so pure-C mode needs zero sherpa_onnx
+
+        conv_frontend = _find_model_file(model_dir, ("conv_frontend.onnx", "conv_frontend.int8.onnx"))
+        encoder = _find_model_file(model_dir, ("encoder.int8.onnx", "encoder.onnx"))
+        decoder = _find_model_file(model_dir, ("decoder.int8.onnx", "decoder.onnx"))
+        tokenizer = model_dir / "tokenizer"
+        if not tokenizer.is_dir():
+            raise FileNotFoundError(f"Tokenizer directory not found at {tokenizer}")
+
+        print(
+            f"[asr] Loading sherpa-onnx Qwen3-ASR from {model_dir} (provider=cpu, threads={num_threads})...",
+            flush=True,
+        )
+        t0 = time.perf_counter()
+        self.recognizer = sherpa_onnx.OfflineRecognizer.from_qwen3_asr(
+            conv_frontend=str(conv_frontend),
+            encoder=str(encoder),
+            decoder=str(decoder),
+            tokenizer=str(tokenizer),
+            num_threads=num_threads,
+            sample_rate=16000,
+            feature_dim=128,
+            decoding_method="greedy_search",
+            provider="cpu",
+            max_total_len=max_total_len,
+            max_new_tokens=max_new_tokens,
+        )
+        self.load_sec = time.perf_counter() - t0
+        print(f"[asr] sherpa-onnx loaded in {self.load_sec:.2f}s (0 MB VRAM).", flush=True)
+
+    def transcribe(self, audio: AudioSamples, sample_rate: int, prompt: str = "", language: str = "") -> str:
+        stream = self.recognizer.create_stream()
+        stream.accept_waveform(sample_rate, audio)
+        self.recognizer.decode_stream(stream)
+        return clean_text(stream.result.text)
+
+    def close(self) -> None:
+        pass
+
+
 class ASRServerState:
-    def __init__(self, recognizer, model_id: str):
-        self.recognizer = recognizer
+    def __init__(self, backend, backend_name: str, model_id: str):
+        self.backend = backend
+        self.backend_name = backend_name
         self.model_id = model_id
         self.lock = threading.Lock()
 
-    def transcribe(self, audio: AudioSamples, sample_rate: int) -> Tuple[str, float]:
+    def transcribe(self, audio: AudioSamples, sample_rate: int, prompt: str = "", language: str = "") -> Tuple[str, float]:
         if len(audio) == 0:
             return "", 0.0
         t0 = time.perf_counter()
         with self.lock:
-            stream = self.recognizer.create_stream()
-            stream.accept_waveform(sample_rate, audio)
-            self.recognizer.decode_stream(stream)
-            text = clean_text(stream.result.text)
+            text = self.backend.transcribe(audio, sample_rate, prompt=prompt, language=language)
         return text, (time.perf_counter() - t0) * 1000.0
 
 
@@ -266,7 +368,16 @@ def make_handler(state: ASRServerState):
         def do_GET(self) -> None:
             path = self.path.split("?", 1)[0]
             if path in ("/health", "/v1/health"):
-                self._send_json(200, {"status": "ok", "model": state.model_id, "provider": "cpu"})
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "model": state.model_id,
+                        "backend": state.backend_name,
+                        "provider": "cpu",
+                        "load_seconds": round(getattr(state.backend, "load_sec", 0.0), 2),
+                    },
+                )
             elif path in ("/v1/models", "/models"):
                 self._send_json(
                     200,
@@ -303,7 +414,12 @@ def make_handler(state: ASRServerState):
 
                 audio, rate = decode_audio_to_16k_float32(file_bytes)
                 audio_sec = len(audio) / float(rate) if rate else 0.0
-                text, ms = state.transcribe(audio, rate)
+                text, ms = state.transcribe(
+                    audio,
+                    rate,
+                    prompt=fields.get("prompt", ""),
+                    language=fields.get("language", ""),
+                )
                 print(
                     f"[asr] {audio_sec:.2f}s audio -> {ms:.0f}ms ({len(text)} chars): {text[:80]!r}",
                     flush=True,
@@ -323,8 +439,10 @@ def make_handler(state: ASRServerState):
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Local CPU Qwen3-ASR OpenAI-compatible HTTP server")
-    parser.add_argument("--model-dir", required=True, help="Directory with Qwen3-ASR sherpa-onnx files")
-    parser.add_argument("--model-id", default="qwen3-asr", help="Model ID advertised by /v1/models")
+    parser.add_argument("--backend", choices=("c", "sherpa"), default="c")
+    parser.add_argument("--lib-path", default="", help="Path to libqwen_asr.so (for --backend c)")
+    parser.add_argument("--model-dir", required=True, help="Directory with Qwen3-ASR model files")
+    parser.add_argument("--model-id", default="qwen3-asr-0.6b", help="Model ID advertised by /v1/models")
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8001)
     parser.add_argument("--threads", type=int, default=min(8, max(2, (os.cpu_count() or 4) // 2)))
@@ -332,16 +450,26 @@ def main() -> int:
     parser.add_argument("--max-new-tokens", type=int, default=256)
     args = parser.parse_args()
 
-    recognizer = load_recognizer(
-        Path(args.model_dir),
-        num_threads=args.threads,
-        max_total_len=args.max_total_len,
-        max_new_tokens=args.max_new_tokens,
-    )
-    state = ASRServerState(recognizer, args.model_id)
+    if args.backend == "c":
+        lib_path = Path(args.lib_path or os.path.expanduser("~/.local/share/fury-llm/libqwen_asr.so"))
+        if not lib_path.is_file():
+            raise FileNotFoundError(
+                f"libqwen_asr.so not found at {lib_path}. Run: bash ~/fury-llm-setup/wsl/setup-asr.sh"
+            )
+        backend = PureCQwenASR(lib_path, Path(args.model_dir), num_threads=args.threads)
+    else:
+        backend = SherpaQwenASR(
+            Path(args.model_dir),
+            num_threads=args.threads,
+            max_total_len=args.max_total_len,
+            max_new_tokens=args.max_new_tokens,
+        )
+
+    state = ASRServerState(backend, args.backend, args.model_id)
     server = ThreadingHTTPServer((args.host, args.port), make_handler(state))
     print(
-        f"[asr] Listening on http://{args.host}:{args.port}/v1/audio/transcriptions (model={args.model_id})",
+        f"[asr] Listening on http://{args.host}:{args.port}/v1/audio/transcriptions "
+        f"(backend={args.backend}, model={args.model_id})",
         flush=True,
     )
     try:
@@ -350,6 +478,7 @@ def main() -> int:
         pass
     finally:
         server.server_close()
+        backend.close()
     return 0
 
 
