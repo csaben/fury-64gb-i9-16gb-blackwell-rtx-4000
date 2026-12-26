@@ -76,14 +76,19 @@ bash ~/fury-llm-setup/wsl/setup-basalt.sh --start   # Installs Basalt v0.11.0 & 
 fury-llm start basalt-inkling2                      # Inkling 2 Mini (~2,400 tok/s prompt read, 59-118 tok/s decode)
 fury-llm start basalt-qwen4                         # Qwen4-35B-A3B NVFP4 on Basalt
 
-# --- llama.cpp GGUF profiles (works on Blackwell + non-Blackwell GPUs) ---
+# --- Clark's fused Inkling 2 Mini (csaben/llama.cpp@inkling-3090 + 9.26 GB 2-bit GGUF) ---
+bash ~/fury-llm-setup/wsl/setup-inkling-fused.sh --start  # Compiles llama-server-inkling & starts 9.26 GB Inkling 2 Mini
+fury-llm start inkling2-q2                                # 100% in 16 GB VRAM (~6.7 GB free for 64K KV, 0 CPU spill!)
+
+# --- Upstream llama.cpp GGUF profiles (works on Blackwell + non-Blackwell GPUs) ---
 fury-llm start inkling2-iq3  # Inkling 2 Mini UD-IQ3_XXS (~11.7 GB -> 100% in 16 GB VRAM, 0 CPU spill!)
 fury-llm start inkling2      # Inkling 2 Mini UD-Q3_K_XL (~13.6 GB, near-full 16 GB VRAM residency)
 fury-llm start qwen35        # Qwen3.5-35B-A3B (64k ctx, thinking enabled, reasoning_budget=2048)
 fury-llm start qwen35-fast   # Qwen3.5-35B-A3B (64k ctx, thinking OFF — instant replies, reuses same GGUF)
 fury-llm start qwen3-coder   # Qwen3-Coder-30B-A3B (32k ctx, dedicated non-thinking coding MoE)
 
-# Auto-tune TTFT + decode & verify on the Fury hardware
+# Auto-tune TTFT + decode, benchmark, & verify on the Fury hardware
+fury-llm bench               # Measure ~1.5k-token TTFT + prompt/decode tok/s on active server (A/B compare!)
 fury-llm tune qwen35         # Sweeps --n-cpu-moe down to 0 measuring 1.5k-token TTFT + decode tok/s
 fury-llm tune inkling2       # Same for Inkling 2 Mini on llama.cpp
 fury-llm tune qwen3-coder    # Same for Qwen3-Coder
@@ -118,7 +123,13 @@ Why `qwen35` on `llama.cpp` can feel sluggish on TTFT: with `--n-cpu-moe 18..22`
    - Uses [`jesdga95/basalt`](https://github.com/jesdga95/basalt) native Blackwell `sm_120` NVFP4/MXFP8 kernels, built-in **DSpark speculative drafter**, `--kv nvfp4` (10 KiB/pos), OpenCode session prefix caching (`x-opencode-session-id` + `--prompt-cache-root 2048`), and WSL2-safe pinned RAM (`--checkpoint-pool-mib 512`).
    - On 16 GB Blackwell cards, Basalt hits **~2,400 tok/s prompt read** and **59–118 tok/s decode** on `Inkling-2-Mini-NVFP4-MX8.basalt`.
    - *Note:* Requires Ubuntu 24.04 (`glibc >= 2.38`), CUDA 13 (`libcublas.so.13`), driver R580+, and Blackwell (`sm_120`/`121`). On older GPUs or Ubuntu < 24.04, `setup-basalt.sh` exits cleanly and points you to the `llama.cpp` profiles below.
-2. **Optimized `llama.cpp` path (works on any GPU / Ubuntu version):**
+2. **100% VRAM-resident Fused Inkling 2 Mini (`csaben/llama.cpp@inkling-3090` + 9.26 GB 2-bit GGUF):**
+   ```bash
+   cd ~/fury-llm-setup && git pull && bash wsl/setup-inkling-fused.sh --start
+   ```
+   - Compiles Clark's fused-CUDA `llama.cpp` branch ([`Looping on a 3090`](https://clark.saben.org/looping-on-a-3090)) side-by-side as `~/.local/bin/llama-server-inkling` for `sm_120a` (keeps upstream `llama-server` untouched) and pulls the **9.26 GB** `arelius/Inkling-2-Mini-Q2-3090-GGUF`.
+   - Leaves **~6.7 GB free VRAM** on 16 GB Blackwell for 64K–128K KV cache — **zero CPU spill, zero WDDM pinned-RAM limits**, and easy A/B comparison against `basalt-inkling2` via `fury-llm bench`.
+3. **Optimized upstream `llama.cpp` path (works on any GPU / Ubuntu version):**
    - **Zero-CPU-spill Inkling 2 Mini:** `fury-llm start inkling2-iq3` (`UD-IQ3_XXS`, ~11.7 GB) or `inkling2` (`UD-Q3_K_XL`, ~13.6 GB) fits completely inside 16 GB VRAM so 100% of prompt prefill runs on GPU!
    - **Tuned `llama.cpp` flags:** Compiled with `sm_120a` on Blackwell, `-b 4096 -ub 2048`, `--cache-reuse 256` (KV prefix reuse across OpenCode turns), automatic 1-token CUDA warmup after start, and `fury-llm tune` now sweeps `--n-cpu-moe` down to `0` optimizing directly for 1.5k-token TTFT + decode.
 
@@ -168,6 +179,7 @@ Because `llama.cpp`'s `--fit on` and explicit `--n-cpu-moe` conflict if combined
 | `wsl/bootstrap.sh` | One-line WSL2 bootstrap (`curl \| bash`): installs `git` if missing, clones repo, runs `wsl/setup-wsl.sh` |
 | `wsl/setup-wsl.sh` | Full WSL2 setup: configures `.wslconfig` & VS Code extensions via WSL interop, copies Roo settings to `Downloads`, installs WSL CUDA Toolkit (toolkit-only), builds `llama.cpp` with `-DCMAKE_CUDA_ARCHITECTURES=120a -DGGML_CUDA_FA_ALL_QUANTS=ON -DLLAMA_CURL=ON`, installs OpenCode + `fury-llm` |
 | `wsl/setup-basalt.sh` | One-line WSL2 installer for [`jesdga95/basalt`](https://github.com/jesdga95/basalt) (`sm_120` NVFP4/MXFP8 + DSpark drafter for Inkling 2 Mini & Qwen4-35B-A3B) |
+| `wsl/setup-inkling-fused.sh` | Side-by-side build of `csaben/llama.cpp@inkling-3090` (`llama-server-inkling`) for 9.26 GB 100%-VRAM-resident `inkling2-q2` |
 | `setup.cmd` / `setup.ps1` | Optional Windows entrypoints (only needed if you prefer launching from PowerShell/CMD) |
 | `configs/wslconfig.template` | Raises WSL2 RAM cap to `48GB` (of 64GB), enables `localhostForwarding=true` and gradual memory reclaim |
 | `configs/models.env` | Tuned Basalt (`basalt-inkling2`, `basalt-qwen4`), `llama.cpp` (`inkling2`, `inkling2-iq3`, `qwen35`, `qwen3-coder`), and pure-C Qwen3-ASR profiles |

@@ -24,14 +24,15 @@ fi
 
 mkdir -p "${CONFIG_DIR}" "${STATE_DIR}"
 
-# Load defaults from installed models.env (or repo fallback if run directly from checkout)
-if [[ -f "${INSTALL_DIR}/models.env" ]]; then
-    # shellcheck disable=SC1091
-    source "${INSTALL_DIR}/models.env"
-else
-    SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Load defaults: prefer repo checkout's models.env when invoked directly from a git checkout,
+# otherwise use the installed copy in ~/.local/share/fury-llm/models.env.
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+if [[ -f "${SCRIPT_DIR}/../configs/models.env" ]]; then
     # shellcheck disable=SC1091
     source "${SCRIPT_DIR}/../configs/models.env"
+elif [[ -f "${INSTALL_DIR}/models.env" ]]; then
+    # shellcheck disable=SC1091
+    source "${INSTALL_DIR}/models.env"
 fi
 
 # Load user/tuned overrides if present
@@ -67,7 +68,8 @@ detect_threads() {
 
 llama_supports_flag() {
     local flag="$1"
-    [[ -x "${LLAMA_SERVER_BIN}" ]] && "${LLAMA_SERVER_BIN}" --help 2>&1 | grep -q -- "${flag}"
+    local bin="${2:-$LLAMA_SERVER_BIN}"
+    [[ -x "${bin}" ]] && "${bin}" --help 2>&1 | grep -q -- "${flag}"
 }
 
 server_is_healthy() {
@@ -236,8 +238,18 @@ build_server_cmd() {
             ;;
     esac
 
-    # llama.cpp backend
-    if [[ ! -x "${LLAMA_SERVER_BIN}" ]]; then
+    # llama.cpp backend (select Clark's fused llama-server-inkling for inkling2-q2)
+    SERVER_EXTRA_ENV=()
+    if [[ "${profile}" == "inkling2-q2" ]]; then
+        if [[ -x "${LLAMA_INKLING_BIN}" ]]; then
+            SERVER_BIN="${LLAMA_INKLING_BIN}"
+            SERVER_EXTRA_ENV=(LLAMA_INKLING_CTRL_F16=1)
+        else
+            echo "[ERR] Fused Inkling binary not found at ${LLAMA_INKLING_BIN}." >&2
+            echo "      Build it once with: bash ~/fury-llm-setup/wsl/setup-inkling-fused.sh" >&2
+            return 1
+        fi
+    elif [[ ! -x "${LLAMA_SERVER_BIN}" ]]; then
         echo "[ERR] llama-server binary not found at ${LLAMA_SERVER_BIN}. Run wsl/setup-wsl.sh first." >&2
         return 1
     fi
@@ -257,11 +269,11 @@ build_server_cmd() {
         --metrics
     )
 
-    if [[ "${FURY_CACHE_REUSE:-0}" -gt 0 ]] && llama_supports_flag "--cache-reuse"; then
+    if [[ "${FURY_CACHE_REUSE:-0}" -gt 0 ]] && llama_supports_flag "--cache-reuse" "${SERVER_BIN}"; then
         SERVER_ARGS+=(--cache-reuse "${FURY_CACHE_REUSE}")
     fi
 
-    if [[ "${FURY_MOE_CACHE_MIB:-0}" -gt 0 ]] && llama_supports_flag "--moe-cache-mib"; then
+    if [[ "${FURY_MOE_CACHE_MIB:-0}" -gt 0 ]] && llama_supports_flag "--moe-cache-mib" "${SERVER_BIN}"; then
         SERVER_ARGS+=(--moe-cache-mib "${FURY_MOE_CACHE_MIB}")
     fi
 
@@ -348,18 +360,35 @@ build_server_cmd() {
                 --repeat-penalty 1.0
             )
             ;;
+        inkling2-q2)
+            PROFILE_CTX="${INKLING2_Q2_CTX}"
+            PROFILE_REASONING="true"
+            ensure_model_downloaded "${INKLING2_Q2_FILENAME}" "${INKLING2_Q2_URL}"
+            cpu_moe="${cpu_moe_override:-$INKLING2_Q2_CPU_MOE}"
+            SERVER_ARGS+=(
+                -m "${RESOLVED_MODEL_PATH}"
+                -c "${INKLING2_Q2_CTX}"
+                --temp 1.0
+                --top-p 1.0
+                --top-k 0
+                --min-p 0.0
+                --repeat-penalty 1.0
+            )
+            ;;
         *)
             echo "Unknown profile '${profile}'." >&2
-            echo "Valid profiles: qwen35, qwen35-fast, qwen3-coder, inkling2, inkling2-iq3, basalt-inkling2, basalt-qwen4" >&2
+            echo "Valid profiles: qwen35, qwen35-fast, qwen3-coder, inkling2, inkling2-iq3, inkling2-q2, basalt-inkling2, basalt-qwen4" >&2
             return 1
             ;;
     esac
 
-    if [[ "${auto_fit}" == "1" ]]; then
+    if [[ "${auto_fit}" == "1" ]] && llama_supports_flag "--fit" "${SERVER_BIN}"; then
         SERVER_ARGS+=(--fit on --fit-target 1024)
     else
-        # Never combine --fit on with --n-cpu-moe (they conflict in llama.cpp)
-        SERVER_ARGS+=(--fit off -ngl 99)
+        if llama_supports_flag "--fit" "${SERVER_BIN}"; then
+            SERVER_ARGS+=(--fit off)
+        fi
+        SERVER_ARGS+=(-ngl 99)
         if [[ "${cpu_moe}" -gt 0 ]]; then
             SERVER_ARGS+=(--n-cpu-moe "${cpu_moe}")
         fi
@@ -436,6 +465,9 @@ spawn_server_bg() {
             LD_LIBRARY_PATH="${ld_path}" nohup "${SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
             echo $! > "${PID_FILE}"
         )
+    elif [[ ${#SERVER_EXTRA_ENV[@]} -gt 0 ]]; then
+        env "${SERVER_EXTRA_ENV[@]}" nohup "${SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
+        echo $! > "${PID_FILE}"
     else
         nohup "${SERVER_BIN}" "${SERVER_ARGS[@]}" > "${LOG_FILE}" 2>&1 &
         echo $! > "${PID_FILE}"
@@ -450,7 +482,7 @@ cmd_start() {
 
     while [[ $# -gt 0 ]]; do
         case "$1" in
-            qwen35|qwen35-fast|qwen3-coder|inkling2|inkling2-iq3|basalt-inkling2|basalt-qwen4)
+            qwen35|qwen35-fast|qwen3-coder|inkling2|inkling2-iq3|inkling2-q2|basalt-inkling2|basalt-qwen4)
                 profile="$1"
                 shift
                 ;;
@@ -497,6 +529,8 @@ cmd_start() {
         if [[ "${SERVER_BACKEND}" == "basalt" ]]; then
             cd "${SERVER_CWD}"
             LD_LIBRARY_PATH="$(build_basalt_ld_path)" exec "${SERVER_BIN}" "${SERVER_ARGS[@]}"
+        elif [[ ${#SERVER_EXTRA_ENV[@]} -gt 0 ]]; then
+            exec env "${SERVER_EXTRA_ENV[@]}" "${SERVER_BIN}" "${SERVER_ARGS[@]}"
         else
             exec "${SERVER_BIN}" "${SERVER_ARGS[@]}"
         fi
@@ -542,6 +576,9 @@ cmd_pull() {
             ;;
         inkling2-iq3)
             ensure_model_downloaded "${INKLING2_IQ3_FILENAME}" "${INKLING2_IQ3_URL}"
+            ;;
+        inkling2-q2)
+            ensure_model_downloaded "${INKLING2_Q2_FILENAME}" "${INKLING2_Q2_URL}"
             ;;
         basalt-inkling2)
             ensure_model_downloaded "${BASALT_INKLING2_FILENAME}" "${BASALT_INKLING2_URL}" "${BASALT_MODELS_DIR}"
@@ -596,6 +633,19 @@ cmd_verify() {
         --model "${FURY_ALIAS}" \
         --log-file "${LOG_FILE}" \
         "$@"
+}
+
+cmd_bench() {
+    local profile
+    profile=$(cat "${PROFILE_FILE}" 2>/dev/null || echo "active")
+    echo "Benchmarking '${profile}' on http://${FURY_HOST}:${FURY_PORT}/v1 (~1.5k-token streaming prompt)..."
+    local metrics tps ttft ptps
+    metrics=$(python3 "${VERIFY_SCRIPT}" --base-url "http://${FURY_HOST}:${FURY_PORT}" --model "${FURY_ALIAS}" --ttft-bench)
+    read -r tps ttft ptps <<< "${metrics}"
+    echo "  Profile:    ${profile}"
+    echo "  TTFT:       ${ttft} s"
+    echo "  Prompt:     ${ptps} tok/s"
+    echo "  Decode:     ${tps} tok/s"
 }
 
 cmd_tune() {
@@ -721,6 +771,11 @@ Configured profiles (override in ${OVERRIDES_FILE}):
 
   basalt-qwen4     ${BASALT_QWEN4_FILENAME} (NVFP4 + Blackwell kernels)
                    ctx=${BASALT_QWEN4_CTX}, kv=${BASALT_QWEN4_KV}
+
+  --- Clark's fused llama.cpp (csaben/llama.cpp@inkling-3090 — 100% VRAM resident!) ---
+  inkling2-q2      ${INKLING2_Q2_FILENAME} (9.26 GB calibrated 2-bit -> 0 CPU spill, ~6.7 GB free VRAM!)
+                   ctx=${INKLING2_Q2_CTX}, --n-cpu-moe=${INKLING2_Q2_CPU_MOE}
+                   Build once: bash ~/fury-llm-setup/wsl/setup-inkling-fused.sh
 
   --- llama.cpp GGUF profiles (works on Blackwell + non-Blackwell GPUs) ---
   inkling2         ${INKLING2_FILENAME} (~13.6 GB, fits almost/fully in 16GB VRAM)
@@ -1117,12 +1172,14 @@ fury-llm - Local llama.cpp, Basalt (Blackwell), & Qwen3-ASR manager for HP ZBook
 
 Usage:
   fury-llm start <profile> [--auto-fit] [--cpu-moe N] [--fg]
-      Basalt (Blackwell sm_120):  basalt-inkling2 | basalt-qwen4
-      llama.cpp (GGUF):           inkling2 | inkling2-iq3 | qwen35 | qwen35-fast | qwen3-coder
+      Basalt (Blackwell sm_120):   basalt-inkling2 | basalt-qwen4
+      Fused Inkling (9.26 GB):     inkling2-q2
+      llama.cpp (GGUF):            inkling2 | inkling2-iq3 | qwen35 | qwen35-fast | qwen3-coder
   fury-llm stop
   fury-llm status
   fury-llm logs [-f]
   fury-llm pull <profile|both>
+  fury-llm bench                                Measure ~1.5k-token TTFT + prompt/decode tok/s
   fury-llm tune [qwen35|qwen3-coder|inkling2]   Sweep --n-cpu-moe for lowest TTFT + fastest decode
   fury-llm verify                               Prove GPU active, TTFT, reasoning, and tool calls
   fury-llm opencode [args...]                   Ensure server is up and launch offline OpenCode TUI
@@ -1138,6 +1195,7 @@ case "${1:-help}" in
     status)   shift; cmd_status "$@" ;;
     logs)     shift; cmd_logs "$@" ;;
     pull)     shift; cmd_pull "$@" ;;
+    bench)    shift; cmd_bench "$@" ;;
     tune)     shift; cmd_tune "$@" ;;
     verify)   shift; cmd_verify "$@" ;;
     opencode) shift; cmd_opencode "$@" ;;
