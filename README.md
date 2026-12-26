@@ -66,6 +66,27 @@ What that single WSL command does automatically:
 
 ---
 
+## Which Profile Should I Use? (Quick Guide)
+
+Every profile serves the exact same OpenAI endpoint (`http://127.0.0.1:8080/v1`, alias `local-coder`), so you can swap freely without touching OpenCode or Roo Code settings. Run `fury-llm bench` after switching to compare TTFT and decode speed directly.
+
+| Profile | Engine & Size | What's the point? | When to use it | One-time setup / start |
+| --- | --- | --- | --- | --- |
+| **`basalt-inkling2`** *(top pick on Fury)* | Basalt (`sm_120`), 19.6 GB (NVFP4/MXFP8 + DSpark) | **Best quality + fast TTFT & decode on Blackwell.** Uses native `sm_120` NVFP4/MXFP8 kernels, built-in speculative drafting, and OpenCode prefix caching (~2,400 tok/s prefill, ~59–118 tok/s decode). | **Daily driver on Fury** when running Ubuntu 24.04 + CUDA 13 + R580+ driver and WSL2 pinned RAM behaves cleanly. | `bash wsl/setup-basalt.sh --start` → `fury-llm start basalt-inkling2` |
+| **`inkling2-q2`** *(fastest 100%-VRAM)* | Clark's fused `llama.cpp` (`inkling-3090`), **9.26 GB** | **Zero CPU spill & zero WDDM pinned-RAM risk.** Fits 100% inside 16 GB VRAM (~6.7 GB free for 64K–128K KV!) with fused CUDA ops (~650 launches/tok instead of 7,200). Small +3.8% PPL trade for 2-bit experts. | **Snappiest feel / backup if Basalt hits WSL2 pinned-RAM limits or Ubuntu < 24.04**, or when you want huge 64K–128K context entirely in VRAM. | `bash wsl/setup-inkling-fused.sh --start` → `fury-llm start inkling2-q2` |
+| **`basalt-qwen4`** | Basalt (`sm_120`), NVFP4 | Next-gen Qwen4-35B-A3B with native Blackwell NVFP4 kernels & prefix caching. | Want Qwen-family coding style on Basalt instead of Inkling 2 Mini. | `fury-llm start basalt-qwen4` |
+| **`qwen35`** / **`qwen35-fast`** | Upstream `llama.cpp`, 22.2 GB (`UD-Q4_K_XL`) | High-precision 4-bit Qwen3.5 reasoning (`qwen35`) or instant non-thinking (`qwen35-fast`). Spills ~half of MoE experts to 64 GB RAM (slower TTFT than Inkling). | Hard debugging where you want Qwen3.5's 4-bit reasoning (`qwen35`), or quick Q&A (`qwen35-fast`). Run `fury-llm tune qwen35` once to minimize TTFT. | `fury-llm start qwen35` (or `qwen35-fast`) |
+| **`qwen3-coder`** | Upstream `llama.cpp`, 17.7 GB (`UD-Q4_K_XL`) | Dedicated non-thinking coding MoE — zero `<think>` loops, strong syntax & tool calling. | Pure code edits / refactors when you want zero thinking overhead. | `fury-llm start qwen3-coder` |
+| **`inkling2-iq3`** / **`inkling2`** | Upstream `llama.cpp`, 11.7 / 13.6 GB | Unsloth 3-bit Inkling 2 Mini on stock `llama.cpp` (fits in 16 GB VRAM, no custom fork needed). | Only needed if you want stock upstream `llama.cpp` without compiling `inkling-3090` or installing Basalt. | `fury-llm start inkling2-iq3` |
+
+**Simple rule of thumb on the Fury:**
+1. Start with **`basalt-inkling2`** (best quality + fast prefill + speculative decoding).
+2. Also try **`inkling2-q2`** (`fury-llm bench` both!) — if it feels even snappier or if WSL2 WDDM ever complains about Basalt's pinned RAM, `inkling2-q2` lives 100% inside your 16 GB VRAM with zero spill.
+3. Keep **`qwen35`** / **`qwen3-coder`** around as a second opinion for tricky bugs.
+4. For voice dictation in OpenCode, run **`bash wsl/setup-asr.sh`** once — pure-C Qwen3-ASR loads in ~1–2s and uses **0 MB VRAM** so it never fights your LLM.
+
+---
+
 ## Daily Commands (inside WSL2)
 
 All profiles expose the same OpenAI model alias (`local-coder` on `http://127.0.0.1:8080/v1`), so switching backend models or engines works immediately in both Roo Code and OpenCode without touching UI settings:
