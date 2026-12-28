@@ -86,6 +86,81 @@ else
     git clone --depth 1 --branch "${BRANCH}" https://github.com/csaben/llama.cpp.git "${SRC_DIR}"
 fi
 
+log "Applying CUDA 13 / GCC 13+ compatibility patch (strip __restrict__ from __global__ param lists)"
+# CUDA 13 cudafe++ drops __restrict__ on generated __wrapper__device_stub_* template specializations
+# while keeping it on the primary template declaration, causing GCC 13/14 to reject templated __global__ kernels.
+python3 - "${SRC_DIR}/ggml/src/ggml-cuda" << 'PY'
+import pathlib, re, sys
+
+root = pathlib.Path(sys.argv[1])
+patched_files = 0
+
+def skip_parens(src, pos):
+    depth = 1
+    k = pos + 1
+    n = len(src)
+    while k < n and depth > 0:
+        if src[k] == "(":
+            depth += 1
+        elif src[k] == ")":
+            depth -= 1
+        k += 1
+    return k
+
+def strip_restrict_in_global_params(src):
+    out = []
+    i = 0
+    n = len(src)
+    count = 0
+    marker = "__global__"
+    while i < n:
+        idx = src.find(marker, i)
+        if idx == -1:
+            out.append(src[i:])
+            break
+        out.append(src[i:idx])
+        j = idx + len(marker)
+        # Advance past return type, __launch_bounds__(...), attributes, and function name to reach param '('
+        paren_start = -1
+        while j < n:
+            if src[j] in "{;":
+                break
+            m_lb = re.match(r"__launch_bounds__\s*\(", src[j:])
+            if m_lb:
+                j = skip_parens(src, j + m_lb.end() - 1)
+                continue
+            if src[j] == "(":
+                paren_start = j
+                break
+            j += 1
+        if paren_start == -1:
+            out.append(src[idx:j])
+            i = j
+            continue
+        k = skip_parens(src, paren_start)
+        params = src[paren_start:k]
+        new_params = re.sub(r"\b(?:GGML_CUDA_RESTRICT|__restrict__|__restrict)\b", "", params)
+        if new_params != params:
+            count += 1
+        out.append(src[idx:paren_start] + new_params)
+        i = k
+    return "".join(out), count
+
+for name in ("mmvq.cu", "inkling.cu"):
+    p = root / name
+    if not p.is_file():
+        continue
+    original = p.read_text(encoding="utf-8")
+    updated, cnt = strip_restrict_in_global_params(original)
+    if cnt > 0:
+        p.write_text(updated, encoding="utf-8")
+        patched_files += 1
+        print(f"    Patched {cnt} __global__ kernel signature(s) in {name}")
+
+if patched_files == 0:
+    print("    No __global__ __restrict__ signatures needed patching.")
+PY
+
 log "Compiling llama-server & llama-bench with fused Inkling ops for CUDA arch=${CUDA_ARCH}"
 rm -rf "${SRC_DIR}/build"
 cmake -S "${SRC_DIR}" -B "${SRC_DIR}/build" \
